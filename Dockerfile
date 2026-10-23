@@ -12,6 +12,7 @@ RUN apt-get update \
         libcurl4-openssl-dev \
         libhwloc-dev \
         libswscale-dev \
+        liburing-dev \
         ninja-build \
         pkg-config \
     && rm -rf /var/lib/apt/lists/*
@@ -38,7 +39,10 @@ RUN apt-get update \
         libcurl4t64 \
         libhwloc15 \
         libswscale7 \
+        liburing2 \
     && rm -rf /var/lib/apt/lists/*
+
+RUN rm -rf /usr/local/cuda-13.1/compat /usr/local/cuda-13/compat /usr/local/cuda/compat
 
 COPY --from=build /build/apps/ninfer /usr/local/bin/ninfer
 COPY --from=build /build/apps/ninfer-serve /usr/local/bin/ninfer-serve
