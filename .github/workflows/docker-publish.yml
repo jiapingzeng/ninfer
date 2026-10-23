@@ -1,0 +1,72 @@
+name: Docker image
+
+on:
+  push:
+    branches: [master]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+  workflow_dispatch:
+
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build and push
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Add license texts to the image
+        run: |
+          set -euo pipefail
+          mkdir -p .ci-licenses
+          cp LICENSE .ci-licenses/
+          find third_party -maxdepth 2 -type f \
+            \( -iname 'licen[cs]e*' -o -iname 'copying*' -o -iname '*-licen[cs]e*' \) \
+            -exec cp --parents {} .ci-licenses/ \;
+          find .ci-licenses -type f | sort
+          { cat Dockerfile; printf '\nCOPY .ci-licenses/ /usr/share/licenses/ninfer/\n'; } \
+            > "$RUNNER_TEMP/Dockerfile"
+
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: |
+            ghcr.io/${{ github.repository_owner }}/ninfer
+            name=docker.io/${{ vars.DOCKERHUB_USERNAME }}/ninfer,enable=${{ vars.DOCKERHUB_USERNAME != '' }}
+          flavor: latest=false
+          tags: |
+            type=raw,value=latest
+            type=sha
+          labels: |
+            org.opencontainers.image.title=ninfer
+            org.opencontainers.image.description=High-performance single-GPU inference for selected model checkpoints and GPUs.
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - if: vars.DOCKERHUB_USERNAME != ''
+        uses: docker/login-action@v3
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ runner.temp }}/Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
