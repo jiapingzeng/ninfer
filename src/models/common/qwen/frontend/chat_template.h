@@ -1,8 +1,7 @@
 #pragma once
 
-#include "models/common/qwen/frontend/tokenizer.h"
-#include "text/jinja.h"
-
+#include "models/common/frontend/chat_template.h"
+#include "models/common/qwen/frontend/chat_protocol.h"
 #include "models/common/qwen/frontend/prepared_prompt.h"
 #include <ninfer/types.h>
 
@@ -15,9 +14,6 @@
 #include <vector>
 
 namespace ninfer::models::qwen::frontend {
-
-inline constexpr std::string_view kCanonicalReasoningCloseSerialization = "\n</think>\n\n";
-
 struct ToolCall {
     std::string id;
     std::string name;
@@ -32,15 +28,15 @@ enum class ChatPartKind {
 
 struct MediaPlaceholderByteSpec {
     text::ByteSpan bytes;
-    Modality modality      = Modality::Image;
-    std::size_t item_index = 0;
+    models::frontend::Modality modality = models::frontend::Modality::Image;
+    std::size_t item_index              = 0;
 };
 
 struct MediaTokenRunByteSpec {
     text::ByteSpan bytes;
-    Modality modality       = Modality::Image;
-    std::size_t item_index  = 0;
-    std::size_t frame_index = 0;
+    models::frontend::Modality modality = models::frontend::Modality::Image;
+    std::size_t item_index              = 0;
+    std::size_t frame_index             = 0;
 };
 
 struct MediaData {
@@ -82,6 +78,7 @@ struct ChatMessage {
     std::string reasoning_content;
     std::vector<ToolCall> tool_calls;
     std::string tool_call_id;
+    bool tool_result_is_error = false;
 
     [[nodiscard]] bool has_media() const noexcept;
 };
@@ -96,27 +93,31 @@ struct ChatRenderOptions {
     std::optional<bool> preserve_thinking;
     std::string chat_template_kwargs_json;
     bool add_vision_id = false;
+    PromptDefaults defaults;
     std::vector<std::string> tool_jsons;
     std::vector<PromptCacheMarker> cache_markers;
 };
 
 struct RewriteCheckpointByteSpec {
-    RewriteCheckpointKind kind = RewriteCheckpointKind::TurnClosure;
-    std::size_t offset         = 0;
+    models::frontend::RewriteCheckpointKind kind =
+        models::frontend::RewriteCheckpointKind::TurnClosure;
+    std::size_t offset = 0;
     // A proven earlier content boundary may share the input recovery state with Shared.
     // offset remains the typed rewrite boundary in the serialized conversation.
     std::size_t recovery_offset = 0;
 };
 
 struct RenderedChat {
+    std::optional<bool> enable_thinking;
     std::string text;
     std::string continuation_content;
     std::vector<text::ByteSpan> literal_spans;
+    // Qwen4's encoder independently tokenizes each protocol segment.
+    std::vector<std::size_t> segment_boundaries;
     bool starts_in_reasoning = false;
     std::vector<MediaPlaceholderByteSpec> media_placeholders;
     std::vector<MediaTokenRunByteSpec> media_token_runs;
     std::optional<RewriteCheckpointByteSpec> rewrite_checkpoint;
-    std::vector<std::size_t> rewrite_execution_boundaries;
     // Index n is the exact byte frontier after serializing the first n input messages. A missing
     // value means the template has no independent boundary there (for example, before a leading
     // instruction message folded into the system preamble).
@@ -129,17 +130,21 @@ class CompiledChatTemplate {
 public:
     [[nodiscard]] static CompiledChatTemplate
     resolve(std::string_view source, std::string source_name = "chat_template.jinja",
-            nlohmann::ordered_json special_tokens = nlohmann::ordered_json::object());
+            nlohmann::ordered_json special_tokens = nlohmann::ordered_json::object(),
+            ChatProtocol protocol                 = ChatProtocol::Legacy);
     [[nodiscard]] RenderedChat render(const std::vector<ChatMessage>& messages,
                                       ChatRenderOptions options         = {},
                                       const PreparationControl& control = {}) const;
 
-private:
-    CompiledChatTemplate(text::JinjaTemplate compiled, nlohmann::ordered_json special_tokens)
-        : compiled_(std::move(compiled)), special_tokens_(std::move(special_tokens)) {}
+    void validate_protocol() const;
 
-    text::JinjaTemplate compiled_;
-    nlohmann::ordered_json special_tokens_;
+    explicit CompiledChatTemplate(models::frontend::ChatTemplate compiled,
+                                  ChatProtocol protocol = ChatProtocol::Legacy)
+        : compiled_(std::move(compiled)), protocol_(protocol) {}
+
+private:
+    models::frontend::ChatTemplate compiled_;
+    ChatProtocol protocol_;
 };
 
 } // namespace ninfer::models::qwen::frontend

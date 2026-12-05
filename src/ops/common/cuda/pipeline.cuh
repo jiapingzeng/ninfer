@@ -41,6 +41,20 @@ __device__ __forceinline__ void cp_async_zfill(void* smem_dst, const void* gmem_
     }
 }
 
+template <Cache Policy>
+__device__ __forceinline__ void cp_async_cache_hint(void* destination, const void* source,
+                                                    int valid_bytes, std::uint64_t policy) {
+    if constexpr (Policy == Cache::cg) {
+        asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2, %3;"
+                     :
+                     : "r"(smem_addr(destination)), "l"(source), "r"(valid_bytes), "l"(policy));
+    } else {
+        asm volatile("cp.async.ca.shared.global.L2::cache_hint [%0], [%1], 16, %2, %3;"
+                     :
+                     : "r"(smem_addr(destination)), "l"(source), "r"(valid_bytes), "l"(policy));
+    }
+}
+
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n"); }
 
 template <int Groups>
@@ -87,6 +101,14 @@ __device__ __forceinline__ void cta_mbarrier_wait(std::uint64_t* barrier, std::u
 
 __device__ __forceinline__ void cta_mbarrier_arrive(std::uint64_t* barrier) {
     asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" : : "r"(smem_addr(barrier)) : "memory");
+}
+
+__device__ __forceinline__ void cta_mbarrier_expect_tx(std::uint64_t* barrier,
+                                                       std::uint32_t bytes) {
+    asm volatile("mbarrier.expect_tx.relaxed.cta.shared::cta.b64 [%0], %1;"
+                 :
+                 : "r"(smem_addr(barrier)), "r"(bytes)
+                 : "memory");
 }
 
 __device__ __forceinline__ void cta_mbarrier_arrive_expect_tx(std::uint64_t* barrier,

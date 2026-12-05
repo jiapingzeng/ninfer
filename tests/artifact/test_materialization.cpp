@@ -15,7 +15,9 @@
 
 namespace ninfer::test {
 void materialization_cuda_errors(DeviceContext& device);
-}
+void materialization_alignment_checks(std::optional<CudaExecutionView>);
+void encoded_slice_checks(std::optional<CudaExecutionView>);
+} // namespace ninfer::test
 
 namespace {
 
@@ -200,7 +202,8 @@ void failure_and_host_only(DeviceContext& device) {
     Binder binder(reader);
     const auto resource = binder.resource("text", "tokenizer.json");
     auto backing =
-        materialize(reader, plan_materialization(reader, {}, std::move(binder).finish()));
+        materialize(reader, plan_materialization(reader, std::span<const PlacementRequest>{},
+                                                 std::move(binder).finish()));
     require(backing.stats().device_capacity_bytes == 0 && backing.stats().h2d_bytes == 0 &&
                 backing.host_bytes(resource).size() == 5,
             "Host-only demand allocated device weights");
@@ -239,31 +242,32 @@ void file_roundtrip(DeviceContext& device, const std::filesystem::path& path, bo
         if (writer_fixture) { requests.push_back({reader.find("nvfp4"), Device::cpu()}); }
         auto plan = plan_materialization(reader, requests, std::move(binder).finish());
         for (const auto& placement : plan.device_objects) {
-            auto bytes = reader.read_object(placement.object);
-            if (writer_fixture && reader.directory().tensor(placement.object).id == "matrix") {
+            const auto object = plan.tensors.at(placement.storage.index).whole_object.value();
+            auto bytes        = reader.read_object(object);
+            if (writer_fixture && reader.directory().tensor(object).id == "matrix") {
                 require(bytes.size() == 130 * 130 * 2, "Python writer changed tensor dimensions");
                 for (std::size_t i = 0; i < bytes.size(); ++i) {
                     require(bytes[i] == std::byte((i * 37 + 11) % 251),
                             "C++ reading differs from known Python writer input bytes");
                 }
             }
-            expected.emplace(placement.object.index, std::move(bytes));
+            expected.emplace(object.index, std::move(bytes));
         }
         storage.emplace(materialize(reader, std::move(plan), device.transfer_view()));
         if (writer_fixture) {
             const auto& paged = storage->device_parent(reader.find("nf4"));
-            require(paged.geometry.bytes == 8196 && paged.weight_divisors.size() == 1 &&
-                        paged.weight_divisors[0] == 2.0F,
+            require(paged.geometry.bytes == 8196 && paged.matrix_scales.size() == 1 &&
+                        paged.matrix_scales[0] == 2.0F,
                     "NF4 materialization lost paged geometry or the FP32 divisor");
             const auto& bank = storage->device_parent(reader.find("nvfp4"));
-            require(bank.weight_divisors.size() == 3 && bank.weight_divisors[0] == 2 &&
-                        bank.weight_divisors[1] == 3 && bank.weight_divisors[2] == 5,
+            require(bank.matrix_scales.size() == 3 && bank.matrix_scales[0] == 2 &&
+                        bank.matrix_scales[1] == 3 && bank.matrix_scales[2] == 5,
                     "NVFP4 materialization lost independent matrix divisors");
-            require(bank.weight_divisors.data() ==
-                        storage->host_parent(reader.find("nvfp4")).weight_divisors.data(),
+            require(bank.matrix_scales.data() ==
+                        storage->host_parent(reader.find("nvfp4")).matrix_scales.data(),
                     "Host and CUDA parents do not share their owned divisor metadata");
             const auto slice = native_weight({{128, 128}, {{&bank, 384 * 128, 512 * 128}}});
-            require(slice.weight_scale_divisor == 3 && slice.qdata == bank.data + 24576 &&
+            require(slice.weight_scale == 3 && slice.qdata == bank.data + 24576 &&
                         slice.scales == bank.data + 52224,
                     "materialized NVFP4 slice used a different expert");
         }
@@ -351,6 +355,8 @@ int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--cpu-only") {
             cpu_materialization();
+            ninfer::test::materialization_alignment_checks({});
+            ninfer::test::encoded_slice_checks({});
             std::cout << "CPU-only tensor and resource materialization passed\n";
             return 0;
         }
@@ -371,6 +377,8 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("expected [--artifact|--writer-fixture PATH]");
         }
         materialization(device);
+        ninfer::test::materialization_alignment_checks(device.transfer_view());
+        ninfer::test::encoded_slice_checks(device.transfer_view());
         registered_materialization(device);
         failure_and_host_only(device);
         ninfer::test::materialization_cuda_errors(device);

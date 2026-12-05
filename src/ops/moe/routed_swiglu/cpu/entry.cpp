@@ -21,20 +21,13 @@ void require(bool condition, const char* message) {
 
 class Operands {
 public:
-    Operands(const Tensor& x, Tensor& out, MemoryArena& workspace, std::size_t capacity,
-             int hidden) {
+    Operands(const Tensor& x, Tensor& out, ConstMemorySpan scratch, int hidden) {
         operand::tensor(x, DType::BF16, {hidden, x.ne[1]}, 2, op, "x", Device::cpu());
         operand::tensor(out, DType::FP32, {hidden, x.ne[1]}, 4, op, "destination", Device::cpu());
-        operand::device(workspace.device(), Device::cpu(), op, "workspace");
-        require(capacity <= workspace.capacity() - workspace.used(),
-                "routed_swiglu CPU: insufficient workspace");
+        operand::device(scratch.device, Device::cpu(), op, "workspace");
         output_ = operand::range(out, op);
-        if (capacity) {
-            const auto* begin =
-                static_cast<const std::byte*>(workspace.storage().data) + workspace.used();
-            require(operand::aligned(begin, 256),
-                    "routed_swiglu CPU: workspace cursor must be 256-byte aligned");
-            scratch_ = operand::range(begin, capacity, op);
+        if (scratch.bytes) {
+            scratch_ = operand::range(scratch.data, scratch.bytes, op);
             operand::disjoint(output_, scratch_, op);
         }
         read(x.data, x.bytes());
@@ -66,14 +59,14 @@ public:
                 "routed_swiglu CPU: weight bank differs from the profile");
         require(geometry.group_size == (nvfp4 ? 16 : 64) &&
                     geometry.padded_columns == unsigned(columns) &&
-                    geometry.scale_block_rows == 1 && layout.has_divisors == nvfp4,
+                    geometry.scale_block_rows == 1 && layout.has_matrix_scales == nvfp4,
                 "routed_swiglu CPU: invalid weight geometry");
         require(layout.codes.expert_bytes == elements / 2 &&
                     layout.high.expert_bytes == high_bytes &&
                     layout.scales.expert_bytes == elements / (nvfp4 ? 16 : 32) &&
                     layout == describe_weight_bank(geometry, layout.region),
                 "routed_swiglu CPU: invalid native weight planes");
-        require(bank.parent->weight_divisors.size() == geometry.divisor_count,
+        require(bank.parent->matrix_scales.size() == geometry.matrix_scale_count,
                 "routed_swiglu CPU: invalid divisor storage");
         for (int expert = 0; expert < count; ++expert) {
             if (!selected[expert]) { continue; }
@@ -85,8 +78,9 @@ public:
                 read(memory.data, memory.bytes);
             }
             if (nvfp4) {
-                const auto* divisor = bank.parent->weight_divisors.data() + layout.divisor_begin +
-                                      expert * layout.divisor_stride;
+                const auto* divisor = bank.parent->matrix_scales.data() +
+                                      layout.matrix_scale_begin +
+                                      expert * layout.matrix_scale_stride;
                 require(std::isfinite(*divisor) && *divisor > 0,
                         "routed_swiglu CPU: invalid expert divisor");
                 read(divisor, sizeof(float));
@@ -122,7 +116,10 @@ void routed_swiglu(const Tensor& x, const RoutedSwiGLUProfile& profile,
     const int tokens  = x.ne[1];
     impl::validate_capacity(subset.kind, tokens, tokens);
     const auto capacity = subset.kind == ExpertSubsetKind::None ? 0 : shape.capacity(tokens);
-    const Operands operands(x, destination, workspace, capacity, profile.ffn.hidden);
+    auto scope          = workspace.scope();
+    MemoryArena scratch(capacity ? workspace.alloc_bytes(capacity)
+                                 : MemorySpan{nullptr, 0, workspace.device()});
+    const Operands operands(x, destination, scratch.storage(), profile.ffn.hidden);
     if (subset.kind == ExpertSubsetKind::None) {
         std::memset(destination.data, 0, destination.bytes());
         return;
@@ -146,9 +143,11 @@ void routed_swiglu(const Tensor& x, const RoutedSwiGLUProfile& profile,
         const auto offset = std::size_t(t) * profile.top_k;
         for (int j = 0; j < profile.top_k; ++j) {
             const int expert = ids[offset + j];
-            require(expert >= 0 && expert < profile.experts &&
-                        std::isfinite(coefficients[offset + j]),
-                    "routed_swiglu CPU: invalid route ID or coefficient");
+            require(expert >= -1 && expert < profile.experts,
+                    "routed_swiglu CPU: invalid route ID");
+            if (expert == -1) continue;
+            require(std::isfinite(coefficients[offset + j]),
+                    "routed_swiglu CPU: invalid route coefficient");
             for (int previous = 0; previous < j; ++previous) {
                 require(expert != ids[offset + previous], "routed_swiglu CPU: duplicate route ID");
             }
@@ -166,7 +165,6 @@ void routed_swiglu(const Tensor& x, const RoutedSwiGLUProfile& profile,
                   2 * profile.ffn.intermediate, profile.ffn.hidden, profile.experts, selected);
     operands.bank(experts.down, profile.ffn.down_type, profile.ffn.down_layout, profile.ffn.hidden,
                   profile.ffn.intermediate, profile.experts, selected);
-    auto scope = workspace.scope();
     const kernel::Invocation args{.input        = static_cast<const std::uint16_t*>(x.data),
                                   .ids          = ids,
                                   .coefficients = coefficients,
@@ -175,7 +173,7 @@ void routed_swiglu(const Tensor& x, const RoutedSwiGLUProfile& profile,
                                   .mask         = mask,
                                   .output       = static_cast<float*>(destination.data),
                                   .tokens       = tokens};
-    shape.launch(args, workspace, execution);
+    shape.launch(args, scratch, execution);
 }
 
 } // namespace ninfer::ops

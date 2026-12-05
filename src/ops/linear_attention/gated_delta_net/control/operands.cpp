@@ -1,5 +1,6 @@
 #include "ops/linear_attention/gated_delta_net/control/operands.h"
 #include "ops/common/host/operands.h"
+#include "core/platform.h"
 #include <array>
 #include <cmath>
 #include <stdexcept>
@@ -55,12 +56,15 @@ Geometry describe_profile(const ProjectionProfile& weights) {
     const auto& a = weights.first;
     require(valid_linear_policy(a.policy), "invalid activation permission");
     if (!weights.second) {
-        require(a.qtype == QType::BF16 &&
-                    ((a.n == 96 && (a.k == 5120 || a.k == 2560)) || (a.n == 64 && a.k == 2048)),
-                "unsupported parent geometry");
+        bool supported = (a.n == 96 && (a.k == 5120 || a.k == 2560)) || (a.n == 64 && a.k == 2048);
+#if NINFER_TARGET_SPARK
+        supported = supported || (a.n == 48 && a.k == 2560);
+#endif
+        require(a.qtype == QType::BF16 && supported, "unsupported parent geometry");
         return {a.n / 2, a.k};
     }
     const auto& b = *weights.second;
+    require(valid_linear_policy(b.policy), "invalid activation permission");
     require(a.qtype == QType::BF16 && b.qtype == QType::BF16 && a.n == 48 && a.k == 5120 &&
                 b.n == 48 && b.k == 5120,
             "unsupported paired geometry");
@@ -75,9 +79,9 @@ Weights describe_weights(const ProjectionWeights& weights) {
         return {geometry, &w, nullptr};
     }
     const auto& pair = std::get<PairedProjectionWeights>(weights);
-    describe_matrix(pair.first, 48, 5120);
-    describe_matrix(pair.second, 48, 5120);
-    return {geometry, &pair.first, &pair.second};
+    describe_matrix(pair.first.weight, 48, 5120);
+    describe_matrix(pair.second.weight, 48, 5120);
+    return {geometry, &pair.first.weight, &pair.second.weight};
 }
 
 void validate_weights(const Weights& weights) {
@@ -119,6 +123,13 @@ void validate_control(const Tensor& a, const Tensor& b, const Tensor& a_log, con
     vector(dt_bias, DType::FP32, 48, a.ne[1] != 0);
 }
 
+common::operand::Range weight_storage(const Weight& weight) {
+    return common::operand::range(
+        weight.qdata,
+        common::operand::bytes(std::uint64_t(weight.n) * weight.k, dtype_size(DType::BF16), kOp),
+        kOp);
+}
+
 void validate_storage(const Weights* weights, std::span<const Tensor* const> tensors,
                       CudaExecutionView execution, MemorySpan scratch) {
     std::array<common::operand::Range, 11> ranges{};
@@ -127,13 +138,10 @@ void validate_storage(const Weights* weights, std::span<const Tensor* const> ten
         ranges[count++] = common::operand::range(pointer, bytes, kOp);
     };
     if (weights) {
-        const auto& first = *weights->first;
-        common::operand::device(first.device, execution.device(), kOp, "weight");
-        add(first.qdata, common::operand::bytes(std::uint64_t(first.n) * first.k, 2, kOp));
-        if (weights->second) {
-            const auto& second = *weights->second;
-            common::operand::device(second.device, execution.device(), kOp, "weight");
-            add(second.qdata, common::operand::bytes(std::uint64_t(second.n) * second.k, 2, kOp));
+        for (const auto* weight : {weights->first, weights->second}) {
+            if (!weight) continue;
+            common::operand::device(weight->device, execution.device(), kOp, "weight");
+            ranges[count++] = weight_storage(*weight);
         }
     }
     for (const Tensor* tensor : tensors) {

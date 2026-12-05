@@ -24,6 +24,8 @@ _DTYPES = {
     "I64": (torch.int64, 8),
     "I8": (torch.int8, 1),
     "U8": (torch.uint8, 1),
+    "U16": (torch.uint16, 2),
+    "U32": (torch.uint32, 4),
     "F8_E4M3": (torch.float8_e4m3fn, 1),
 }
 
@@ -146,12 +148,12 @@ class SafetensorsSource:
         count = (end - begin) * word_bytes
         fd = self._file(info.file)
         offset = info.offset + begin * word_bytes
-        raw = os.pread(fd, count, offset)
-        if len(raw) != count:
+        raw = bytearray(count)
+        if os.preadv(fd, [raw], offset) != count:
             raise ValueError(f"{name}: short source read")
         self.bytes_read += count
         discard_cached_pages(fd, offset, count)
-        return torch.frombuffer(bytearray(raw), dtype=dtype)
+        return torch.frombuffer(raw, dtype=dtype)
 
     def close(self) -> None:
         while self._fds:

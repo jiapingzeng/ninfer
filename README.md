@@ -1,13 +1,75 @@
 # NInfer
 
-> Selected checkpoints. Maximum single-GPU inference performance.
+> Native C++/CUDA inference for selected models on RTX 5090 and DGX Spark.
 
-NInfer is a from-scratch C++/CUDA inference engine for a single NVIDIA GeForce RTX 5090.
-Qwen3.5 Dense/MoE and Qwen4Exp (Qwen3.8-Flash-Next) support text, image/video prompts and native MTP.
-They use the local CLI or OpenAI-/Anthropic-compatible HTTP APIs. The runtime uses one GPU, one
-resident model, and one to eight execution lanes fixed at startup.
+NInfer runs text and image/video generation through a local CLI or OpenAI- and
+Anthropic-compatible HTTP APIs. It supports single-device execution and model-parallel execution
+across two DGX Sparks, with CUDA Graph decode, speculative decoding, and shared-prefix caching.
+One Engine serves one model with a configurable resident-request capacity. Startup checks the
+resources required by that capacity; decode batches use the requests currently ready to run.
 
-Five official artifacts are available. The quick-start commands use Qwen3.8-27B NVFP4.
+## Supported models and deployments
+
+| Model | Architecture | Deployment | Speculative backends |
+|---|---|---|---|
+| Qwen3.6-27B / Qwen3.8-27B | Qwen3.5 Dense | RTX 5090 | MTP; DFlash2 for Qwen3.8-27B with companion weights |
+| Qwen3.6-35B-A3B | Qwen3.5 MoE | RTX 5090, resident or CPU expert offload | MTP or DFlash with companion weights |
+| Qwen4-35B-A3B | Qwen4 MoE | RTX 5090 (resident experts, Host RAM PLE) | MTP |
+| Qwen3.8-Flash-Next | Qwen4 (legacy Qwen4Exp) | RTX 5090 with CPU expert offload; one or two Sparks | MTP |
+| GLM-5.3-Flash | GLM5Next | Two Sparks | MTP or DFlash2 with companion weights |
+| Inkling-2-Mini | Inkling2 | RTX 5090 | DSpark |
+
+All rows support text, Vision (image-only on Inkling-2-Mini), tools, constrained output, and offline perplexity scoring.
+Vision and speculative decoding require the corresponding components in the artifact and must be
+enabled at startup. Scoring loads Text only. CPU expert offload applies to the RTX 5090 target;
+Spark execution keeps selected weights on the GPU. Flash Next offload also needs substantial system
+RAM for expert weights; see the [CLI guide](docs/cli.md#cpu-expert-offload).
+
+Dual-Spark Flash Next uses TP2, optionally with EP2. GLM uses TP2 plus attention DP2, optionally
+with EP2. The [deployment guide](docs/startup-configuration.md#distributed-deployment) explains
+these settings and worker startup. [Example configurations](examples/configs/) cover the common
+deployments, including Vision, FP8 KV, speculative decoding, and the optimized draft head.
+
+## Build
+
+Build natively on Linux: x86-64 / `sm_120a` for RTX 5090, AArch64 / `sm_121a` for DGX Spark.
+Dependencies are a CUDA toolkit supporting the target, CMake 3.28+, a C++20 host compiler,
+Ninja, `pkg-config`, libjpeg development headers, FFmpeg development libraries
+(`libavformat`, `libavcodec`, `libavutil`, `libswscale`), `hwloc >= 2.5`, `liburing >= 2.5`,
+and `libcurl >= 7.85`. CUDA 13.4 is the development toolkit; CMake checks the requested architecture.
+
+```bash
+git clone https://github.com/Neroued/ninfer.git
+cd ninfer
+cmake --preset rtx5090-release
+cmake --build build/rtx5090-release -j
+```
+
+For a single Spark, use `dgx-spark-release` and `build/dgx-spark-release`.
+For two Sparks, install NCCL and libibverbs development headers and libraries
+(`libibverbs-dev` on Debian/Ubuntu), then build on **both nodes**:
+
+```bash
+cmake --preset dgx-spark-release -DNINFER_ENABLE_DISTRIBUTED=ON
+cmake --build build/dgx-spark-release -j
+```
+
+Communication is selected during preparation. Two-rank Spark groups prefer the Native RDMA
+backend; NCCL remains available for other supported routes. See the
+[deployment guide](docs/startup-configuration.md#distributed-deployment) for network selection.
+
+Product binaries are `apps/ninfer`, `apps/ninfer-serve`, `apps/ninfer-perplexity`, and, with
+distributed execution enabled, `apps/ninfer-worker`. Run them from the build tree; keep its `lib/`
+directory alongside `apps/` when moving outputs. There is no installed C++ SDK.
+
+Product presets omit tests and benchmarks. The `rtx5090-dev` / `dgx-spark-dev` presets enable
+both; the corresponding `-ops` presets build only the lower-level libraries and their checks.
+See [build organization](docs/maintainer/build-system.md) for development options.
+
+## Get weights
+
+The Engine reads v3 `.ninfer` artifacts containing weights, configuration, tokenizer, chat template,
+and component resources. These official downloads are available:
 
 | Model | Weights | Artifact | Download and model card |
 |---|---|---|---|
@@ -16,126 +78,129 @@ Five official artifacts are available. The quick-start commands use Qwen3.8-27B 
 | Qwen3.8-27B | `groupwise-int` | `qwen3_8_27b.ninfer` | [Qwen3.8-27B](https://huggingface.co/neroued/Qwen3.8-27B-NInfer) |
 | Qwen3.8-27B | `nvfp4` | `qwen3_8_27b_nvfp4.ninfer` | [Qwen3.8-27B NVFP4](https://huggingface.co/neroued/Qwen3.8-27B-nvfp4-NInfer) |
 | Qwen3.6-35B-A3B | `groupwise-int` | `qwen3_6_35b_a3b.ninfer` | [Qwen3.6-35B-A3B](https://huggingface.co/neroued/Qwen3.6-35B-A3B-NInfer) |
-
-Each v3 `.ninfer` artifact carries model configuration, encoded weights, logical bindings and
-frontend resources. Runtime execution uses those facts with the implemented model and Op
-capabilities. You can also [convert your own weights](docs/weight-conversion.md), reuse an official
-recipe or choose another supported mixture of formats.
-
-The current engine requires v3 artifacts. Existing official v2 downloads can be
-[upgraded locally](docs/weight-conversion.md#upgrade-an-existing-v2-artifact) without downloading
-the weights again.
-
-## Quick start
-
-NInfer requires x86-64 Linux, an NVIDIA GeForce RTX 5090, a CUDA toolkit supporting `sm_120a`,
-CMake 3.28 or newer, a C++20 host compiler, Ninja, `pkg-config`, FFmpeg development libraries
-(`libavformat`, `libavcodec`, `libavutil`, and `libswscale`), `hwloc >= 2.5`, `liburing >= 2.5`,
-and `libcurl >= 7.85`.
-CUDA 13.4 is the validated development toolkit; CMake does not impose a CUDA version floor.
-The build rejects CUDA architectures other than `sm_120a`.
-
-Build the product binaries:
-
-```bash
-git clone https://github.com/Neroued/ninfer.git
-cd ninfer
-
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j
-```
-
-Tests and benchmarks are excluded from the default build. `cmake --preset release` configures
-the same product build; `cmake --preset dev` also enables tests and benchmarks and finds a
-Python 3 interpreter. Both presets use `build/` and explicitly reset the build options.
-Machine-specific compiler and Python paths belong in the ignored `CMakeUserPresets.json`.
-See [build organization and configuration](docs/maintainer/build-system.md) for details.
-
-There is no install target or packaged binary distribution; run NInfer from its source build tree.
-Python tools run independently of CMake; the standalone HBM probe has its own
-[build command](tools/README.md#standalone-hbm-probe).
-
-Download the artifact used by this example with the Hugging Face CLI:
+| Qwen3.8-Flash-Next | Mixed NVFP4/Q8/NF4 | `qwen3_8_flash_next.ninfer` + 3 parts | [Qwen3.8-Flash-Next](https://huggingface.co/neroued/Qwen3.8-Flash-Next-NInfer) |
+| GLM-5.3-Flash | Mixed NVFP4/Q8 | `glm5_3_flash.ninfer` + 5 parts | [GLM-5.3-Flash](https://huggingface.co/neroued/GLM-5.3-Flash-NInfer) |
+| Inkling-2-Mini | Native NVFP4_MUL/MXFP8 | `inkling2_mini.ninfer` | [Inkling-2-Mini](https://huggingface.co/neroued/Inkling-2-Mini-NInfer) |
+| Qwen4-35B-A3B | Calibrated NVFP4/FP8/NF4 PLE | `qwen4_35b_a3b.ninfer` | [Conversion guide](docs/weight-conversion.md#qwen4-35b-a3b) |
 
 ```bash
 hf download neroued/Qwen3.8-27B-nvfp4-NInfer \
-  qwen3_8_27b_nvfp4.ninfer \
-  --local-dir models
+  qwen3_8_27b_nvfp4.ninfer --local-dir models
+
+hf download neroued/Inkling-2-Mini-NInfer \
+  inkling2_mini.ninfer --local-dir models
 ```
 
-Start a long-running text/agent server with two execution lanes and prefix caching:
+Download Flash Next or GLM with all their storage parts:
 
 ```bash
-./build/apps/ninfer-serve models/qwen3_8_27b_nvfp4.ninfer \
-  --max-context 240000 \
-  --kv-capacity 240000 \
-  --max-concurrency 2 \
-  --kv-dtype fp8 \
-  --device-state-slots 2 \
-  --spec mtp --draft-tokens 3 \
-  --lm-head-draft \
-  --preserve-thinking
+hf download neroued/Qwen3.8-Flash-Next-NInfer \
+  --include 'qwen3_8_flash_next.ninfer*' \
+  --local-dir models/Qwen3.8-Flash-Next-NInfer
+
+hf download neroued/GLM-5.3-Flash-NInfer \
+  --include 'glm5_3_flash.ninfer*' \
+  --local-dir models/GLM-5.3-Flash-NInfer
 ```
 
-Each request has a 240,000-token logical ceiling. A shared 240,000-token Device KV pool serves
-resident requests and retained prefixes. Requests acquire KV pages as execution advances; under
-pressure, the scheduler can pause a request and resume it later. The profile provides two extra
-Device StateImages and the default shared pinned Host budget: 8 GiB plus eight model StateImages,
-used for retained state, KV and pause snapshots.
+Flash Next uses 101.00 GiB across four files; GLM uses 178.33 GiB across six. Keep every part beside
+the entry file and pass only the entry path to NInfer. For two Sparks, place the complete set on each
+node; rank-specific slicing happens during loading. The model cards describe their mixed precision,
+components and deployment options.
 
-Send an OpenAI-style request:
+For custom weights, including GLM FP4 Local and additional companion components, follow
+[weight conversion](docs/weight-conversion.md). The download table describes the
+published artifacts recorded by their model cards. Older v2 files can be
+[upgraded locally](docs/weight-conversion.md#upgrade-an-existing-v2-artifact).
+
+## Run
+
+Run one request on RTX 5090:
+
+```bash
+./build/rtx5090-release/apps/ninfer models/qwen3_8_27b_nvfp4.ninfer \
+  --prompt "Explain prefill and decode briefly." \
+  --max-context 8192 --max-tokens 1024 --kv-dtype fp8
+```
+
+Answer content goes to stdout; reasoning, startup information and the result report go to stderr.
+Use `--messages FILE` and `--vision` for image/video input. See the [CLI guide](docs/cli.md).
+
+For a persistent service, edit a deployment example and launch it:
+
+```bash
+cp examples/configs/rtx5090-qwen3_8-27b-nvfp4.toml ninfer.local.toml
+# Edit model.path for your artifact.
+./build/rtx5090-release/apps/ninfer-serve --config ninfer.local.toml
+```
+
+The example enables Vision, FP8 KV, MTP3 and the optimized draft head. It sets a per-request
+context limit of 240,000 tokens; the actual shared KV/State capacity depends on available memory.
+The startup log reports the Context pool size and an estimated token capacity.
 
 ```bash
 curl http://127.0.0.1:8080/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{
-    "model": "qwen3.8-27b",
-    "messages": [{"role": "user", "content": "Reply with one short sentence."}],
-    "max_tokens": 64
-  }'
+  -d '{"model":"qwen3.8-27b","messages":[{"role":"user","content":"Hello!"}],"max_tokens":1024}'
 ```
 
-Run a one-shot CLI request with a 32,768-token allocation:
+The server defaults to loopback. For LAN access, set `server.host = "0.0.0.0"` and configure
+`server.api_key` as needed. The [Serve guide](docs/serving.md) covers endpoints, tools,
+structured output, streaming, metrics, and request logs.
 
-```bash
-./build/apps/ninfer models/qwen3_8_27b_nvfp4.ninfer \
-  --prompt "Explain prefill and decode, then give a concise conclusion." \
-  --max-context 32768 \
-  --max-new 8192 \
-  --kv-dtype fp8 \
-  --spec mtp --draft-tokens 3 \
-  --lm-head-draft
-```
+Both programs accept `--config FILE`; explicit command-line values override it. The root
+[ninfer.example.toml](ninfer.example.toml) lists every field, while
+[deployment examples](examples/configs/) provide focused starting points.
+[Startup configuration](docs/startup-configuration.md) explains defaults, resource controls,
+and distributed launch. Personal TOML files are ignored by Git.
 
-Answer content is written to stdout. Human-readable startup/runtime diagnostics and the CLI-owned
-reasoning, timing, throughput, memory, and speculative-decoding report are written to stderr;
-reasoning and the result report remain unprefixed product output. On a terminal, weight
-materialization uses one transient progress line followed by a compact Engine-ready summary.
-Redirected stderr receives persistent readable progress without terminal control sequences. Use
-`--log-level debug` for complete startup detail. Option and local input errors remain direct command
-diagnostics. Use `--messages FILE` and `--vision` for structured image/video input; see the
-[CLI guide](docs/cli.md) and [committed examples](examples/cli/).
+## Context and prefix reuse
 
-## Resource-aware long-context reuse
+`max_context` limits a request's input plus generated tokens. `context_capacity` controls a separate,
+startup-sized byte pool on each rank, shared by growing KV histories and continuation state.
+With `auto`, the pool uses the available budget after weights and execution resources are planned.
+It is not multiplied by concurrency, and a logical context limit does not guarantee that every
+active request can simultaneously reach that length.
 
-A reusable checkpoint combines KV with the complete continuation state at an exact token frontier.
-The engine retains completed conversation endpoints and stable input boundaries for multi-turn and
-agent reuse. Inactive checkpoints share Device and pinned Host capacity; pressure reclaims retained
-resources before pausing resident requests. Paused requests resume from a snapshot or rebuild their
-state by replaying already committed tokens.
-
-See [Resource scheduling and context cache](docs/maintainer/resource-scheduling-and-context-cache.md)
-for the algorithm and [Serve TTFT benchmark](tools/bench/ttft/) for public-HTTP coverage of hot
-reuse, Host resume, eviction, shared prefixes, scheduling boundaries, and multimodal load.
+Serve retains exact text and multimodal prefixes, including the state needed to continue them.
+Memory pressure can reclaim cached prefixes or pause active requests for later restoration/replay.
+RTX 5090 can also retain context in pinned Host memory; Spark uses Device context storage.
+See [resource controls](docs/startup-configuration.md#context-and-memory) for tuning.
 
 ## Performance
 
-Published measurements use an RTX 5090. The [performance index](docs/performance.md) links to
-per-model run records and the [measurement rules](docs/performance/methodology.md). The tables
-below are excerpts from those detailed results. Qwen3.8 uses FP8 E4M3 row-256 KV;
-Qwen3.6 uses INT8 group-64 KV.
+The [performance index](docs/performance.md) links to recorded RTX 5090 and DGX Spark measurements,
+their configurations, and [measurement rules](docs/performance/methodology.md). The tables below
+are excerpts from the model result pages.
 
-### Concurrent MTP3 decode
+### DGX Spark: Qwen3.8-Flash-Next
+
+[Measured November 15–16, 2026](docs/performance/qwen3.8-flash-next.md): NVFP4 experts, FP8 KV,
+MTP3 with optimized head, CUDA Graphs, and a 4,096-token prefill chunk. Dual Spark uses TP2,
+including expert TP, and Native communication. Saturation uses the JSONL fixture with an
+8,192-token output budget; cells show steady decode tok/s and draft-token acceptance.
+
+| Deployment | C=1 tok/s / accept | C=2 tok/s / accept | C=4 tok/s / accept | C=8 tok/s / accept | C=16 tok/s / accept | C=32 tok/s / accept |
+|---|---:|---:|---:|---:|---:|---:|
+| Single Spark | 70.0 / 99.5% | 107.9 / 99.5% | 160.1 / 99.3% | 226.4 / 99.3% | 328.5 / 99.1% | — |
+| Dual Spark, TP2 | 109.5 / 99.6% | 177.1 / 99.3% | 281.0 / 99.6% | 399.6 / 99.4% | 581.6 / 99.5% | 811.9 / 99.1% |
+
+MTP3 single-request phase means, in tok/s:
+
+| Deployment | 7,680-token prefill | 260,096-token prefill | Structured decode |
+|---|---:|---:|---:|
+| Single Spark | 3,219.2 | 2,975.0 | 66.8 |
+| Dual Spark, TP2 | 4,783.1 | 4,303.8 | 107.2 |
+
+The [full report](docs/performance/qwen3.8-flash-next.md) includes decode step latency, MTP0/MTP3
+context profiles, scenario statistics, and the 75-request corpus at C=1/2/4/8.
+
+### RTX 5090
+
+These campaigns used FP8 E4M3 row-256 KV for Qwen3.8 and INT8 group-64 KV for Qwen3.6.
+Their model pages retain the measured engine versions, cache formats, and resource settings.
+
+#### Concurrent MTP3 decode
 
 Saturated decode used CUDA Graphs, MTP3, and one 8,192-token generation per active
 request. Throughput uses aggregate committed decode tokens from complete intervals whose actual
@@ -150,7 +215,7 @@ these rates are steady decode (tok/s).
 | [Qwen3.8-27B](docs/performance/qwen3.8-27b.md#decode-saturation) `groupwise-int` | 136.5 / 44.4% | 253.3 / 45.2% | 398.1 / 46.1% | 582.4 / 46.4% |
 | [Qwen3.8-27B](docs/performance/qwen3.8-27b.md#decode-saturation) `nvfp4` | 147.7 / 46.2% | 291.0 / 48.7% | 522.2 / 45.8% | 922.4 / 46.1% |
 
-### Single-request serving
+#### Single-request serving
 
 The serial serving corpus used CUDA Graphs, a 1,024-token prefill chunk, and five
 fixed seeds after warm-up. The table keeps one short-prefill, one extreme-prefill, and one
@@ -165,9 +230,21 @@ linked from each model below.
 | [Qwen3.8-27B](docs/performance/qwen3.8-27b.md#single-request-speculative-decode) `groupwise-int` | 3,331.9 tok/s | 2,139.4 tok/s | 214.7 tok/s |
 | [Qwen3.8-27B](docs/performance/qwen3.8-27b.md#single-request-speculative-decode) `nvfp4` | 12,819.1 tok/s | 4,016.4 tok/s | 231.7 tok/s |
 
+#### Inkling-2-Mini (DSpark K=7)
+
+[Measured November 27, 2026](docs/performance/inkling2-mini.md): calibrated native NVFP4_MUL /
+MXFP8 experts, FP8 full-attention KV, BF16 SWA KV, DSpark `K=7` (adaptive, full head), CUDA
+Graphs, and a 4,096-token prefill chunk. Copy-edit decode saturation (`8,192`-token budget) scales
+from **568.8 tok/s at C=1** to **4,360.8 tok/s at C=16** (94.1%–94.6% acceptance, 7.67× scaling),
+with a supplementary `--swa-kv-dtype fp8` C=32 wave sustaining **6,439.6 tok/s** across 28 active
+streams (peak 1s **6,804.0 tok/s**). Single-request Long NIAH prefill reaches **27,526.6 tok/s**
+at 8,142 tokens and **10,945.2 tok/s** at 275,395 tokens, while DSpark `K=7` decode reaches
+**388.5–286.4 tok/s** (2.00×–2.36× over MTP0). On the 75-request fixed corpus, serving throughput
+scales from **352.0 tok/s at C=1** to **1,224.5 tok/s at C=8** (3.16× makespan speedup).
+
 ## Evaluation
 
-Capability scores were measured through NInfer's OpenAI-compatible serving route with thinking
+The 27B/35B capability scores below were measured through NInfer's OpenAI-compatible serving route with thinking
 enabled, MTP3, and EvalScope 1.9.0 (0-shot, rule scoring, one sample per problem):
 
 | Model profile | AIME 2025 | AIME 2026 | GPQA-Diamond | ERQA | RealWorldQA |
@@ -184,119 +261,64 @@ limit. Text evaluation used 262,144 tokens except Qwen3.8-27B NVFP4, which used 
 fit the RTX 5090 after weights. Each score is one sample per problem; model cards contain the
 correct/total counts and evaluation notes.
 
-## Startup notes
+[Flash Next](model-cards/Qwen3.8-Flash-Next-NInfer/README.md#evaluation) was evaluated separately on
+two Sparks with TP2/EP2, BF16 KV, Vision, MTP3, optimized draft head and EvalScope 1.10.0:
 
-GPU residency is fixed at process startup. `--spec` selects speculative decoding residency, and
-`--vision` independently selects Vision residency. Qwen3.6-35B-A3B DFlash can be combined with
-Vision; it accelerates generated-text decode after multimodal prefill, not Vision encode itself.
+| Benchmark | Accuracy | Correct / scored samples | Repeats per question |
+|---|---:|---:|---:|
+| GPQA-Diamond | 91.79% | 727 / 792 | 4 |
+| AIME 2026 | 97.78% | 88 / 90 | 3 |
+| ERQA | 68.00% | 272 / 400 | 1 |
+| RealWorldQA | 85.75% | 656 / 765 | 1 |
+| MMMU-Pro, standard 10 options | 80.81% | 1,398 / 1,730 | 1 |
+
+These are mean sample accuracies, not pass@k. The card records the generation settings and includes
+the truncated/unparsed samples in the totals. Vision scores retain the original campaign's decoder
+and scoring behavior.
+
+[Inkling-2-Mini](model-cards/Inkling-2-Mini-NInfer/README.md#evaluation) was evaluated on one RTX
+5090 with FP8 full-attention KV, BF16 SWA KV, CUDA Graphs and EvalScope 1.10.0 (0-shot, rule
+scoring, one sample per question):
+
+| Benchmark | Metric | Score | Scored / slice | Configuration |
+|---|---|---:|---:|---|
+| IFBench | Prompt-level strict (loose) | 71.33% (76.00%) | 300 / 300 | DSpark K=7, C=8, 131K ctx, `xhigh` |
+| GPQA-Diamond | Accuracy | 87.88% | 174 / 198 | DSpark K=7, C=8, 196K ctx, `high` |
+| MMMU-Pro, standard 10 options | Accuracy | 75.66% | 1,309 / 1,730 | Vision + DSpark K=7, C=8, 163K ctx, `high` |
+| OpenAI MRCR, 8-needle 262K–524K | Overall MRCR score | 51.52% | 99 / 99 | MTP0, C=1, 589K ctx, `high` |
+
+The [Inkling-2-Mini model card](model-cards/Inkling-2-Mini-NInfer/README.md#evaluation) records
+all generation parameters, budgets, and retained context-truncated or unparsed samples.
 
 ## Docker
 
-Build the runtime image on a host with the NVIDIA Container Toolkit:
+The included Dockerfile builds the RTX 5090 CLI and server. It requires the NVIDIA Container Toolkit
+on the host:
 
 ```bash
 docker build --tag ninfer:local .
-```
-
-Mount the downloaded model and run the same example server profile:
-
-```bash
-docker run --rm \
-  --gpus '"device=0"' \
-  --publish 8080:8080 \
-  --volume "$PWD/models:/models:ro" \
-  ninfer:local \
+docker run --rm --gpus '"device=0"' --publish 8080:8080 \
+  --volume "$PWD/models:/models:ro" ninfer:local \
   ninfer-serve /models/qwen3_8_27b_nvfp4.ninfer \
-  --host 0.0.0.0 \
-  --max-context 240000 \
-  --kv-capacity 240000 \
-  --max-concurrency 2 \
-  --kv-dtype fp8 \
-  --device-state-slots 2 \
-  --spec mtp --draft-tokens 3 \
-  --lm-head-draft \
-  --preserve-thinking
+  --host 0.0.0.0 --max-context 8192 --kv-dtype fp8
 ```
-
-## Capabilities and limits
-
-The official artifacts provide the following capabilities, with optional components enabled at startup:
-
-- text generation with thinking and non-thinking prompt modes;
-- image, multi-image, video, and mixed multimodal messages;
-- chunked prefill, exact-batch CUDA Graph decode, and startup-bounded batched decode;
-- MTP speculative decoding with draft windows from one to five;
-- BF16, INT8, FP8, NVFP4, and K8V4 KV storage;
-- offline causal-perplexity scoring;
-- private and shared exact-prefix reuse with Device/Host State and KV retention;
-- model-aware sampling defaults and explicit sampler overrides;
-- OpenAI Responses Core, OpenAI Chat Completions, and Anthropic Messages, including streaming,
-  tools, local response state, token counting, and usage accounting.
-
-The 35B-A3B target additionally supports DFlash with draft windows from one to fifteen for Text and
-image/video Vision prompts, plus CPU/GPU MoE expert offload with CUDA Graph decode under a
-[GPU memory budget](docs/cli.md). Qwen3.8-27B artifacts with the DFlash2 companion weights support
-`--spec dflash2 --draft-tokens 7` for the same Text/Vision Engine path, with draft counts 1..15
-and either full or optimized proposal heads.
-
-Qwen3.8-Flash-Next uses CPU/GPU Main experts, disk-backed NF4 PLE and segmented CUDA Graph.
-Its native MTP uses the full shared head; DFlash/DFlash2 and optimized proposal heads are not
-supported for this architecture. See the [CLI commands](docs/cli.md),
-[conversion recipe](docs/weight-conversion.md) and
-[current support reference](docs/maintainer/qwen4_exp-execution.md).
-
-The product boundary remains intentionally small:
-
-- one RTX 5090 and one resident model per Engine;
-- one to eight resident execution lanes with bounded FIFO ingress;
-- resource-pressure preemption with snapshot or token-replay recovery;
-- no priority/QoS, multi-GPU, or distributed serving;
-- startup-fixed typed KV pools shared by active requests and retained prefixes;
-- model architectures and format/shape combinations use explicitly implemented native paths;
-- parsed tool calls are returned to the client; NInfer does not execute tools;
-- the in-tree C++ headers are not distributed as an installed SDK.
-
-`--max-context` is each sequence's logical limit. `--kv-capacity` sizes the shared Main Text KV pool
-used by active requests and retained prefixes; `auto` resolves the largest legal capacity at
-startup from the memory remaining after weights. Both explicit and automatic modes use 1 GiB of
-startup planning headroom. Explicit capacities remain fixed for the process lifetime.
 
 ## Documentation
 
-- [Documentation index](docs/README.md)
-- [CLI](docs/cli.md)
-- [HTTP serving](docs/serving.md)
-- [Performance](docs/performance.md)
-- [Perplexity evaluation](docs/perplexity.md)
-- [Weight conversion and custom recipes](docs/weight-conversion.md)
-- [Resource scheduling and context cache](docs/maintainer/resource-scheduling-and-context-cache.md)
-- [Serve TTFT benchmark](tools/bench/ttft/)
-- [CLI examples](examples/cli/)
-- [Contributing](CONTRIBUTING.md)
-
-Run the relevant `--help` for the exact current option contract.
-
-## Support
-
-NInfer is a personal project that I develop out of interest. If you find it useful and would like
-to support its continued development, you can [support the project on Ko-fi](https://ko-fi.com/neroued).
-
-Support is entirely voluntary. It is not a purchase or investment and does not come with financial
-returns, promised services or features, or a role in project decisions. The project's direction,
-priorities, technical choices, and release schedule remain independently determined by the
-maintainer.
+- [Deployment configurations](examples/configs/) and [startup parameters](docs/startup-configuration.md)
+- [CLI](docs/cli.md), [HTTP serving](docs/serving.md), and [perplexity](docs/perplexity.md)
+- [Monitoring API](docs/serving.md#monitoring-api) and [Dashboard](dashboard/README.md)
+- [Weight conversion](docs/weight-conversion.md)
+- [Recorded performance](docs/performance.md), [benchmarks](bench/README.md), and [evaluation](eval/README.md)
+- [Documentation index](docs/README.md) and [contributing](CONTRIBUTING.md)
 
 ## License
 
 NInfer is licensed under the [Apache License 2.0](LICENSE).
 
-The published artifacts are derived from
-[Qwen/Qwen3.6-27B](https://huggingface.co/Qwen/Qwen3.6-27B),
-[Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B), and
-[Qwen/Qwen3.6-35B-A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B). The Qwen3.6-27B NVFP4 artifact
-also uses the fixed packed weights from
-[rdtand/Qwen3.6-27B-PrismaSCOUT-Blackwell-NVFP4-BF16-vllm](https://huggingface.co/rdtand/Qwen3.6-27B-PrismaSCOUT-Blackwell-NVFP4-BF16-vllm).
-The Qwen3.8-27B NVFP4 artifact also uses the fixed mixed FP8/NVFP4 weights from
-[unsloth/Qwen3.8-27B-NVFP4](https://huggingface.co/unsloth/Qwen3.8-27B-NVFP4). These source
-repositories are distributed under Apache-2.0. Vendored dependencies retain their own license files
-under `third_party/`.
+The 27B, 35B-A3B, Qwen4-35B-A3B and Inkling-2-Mini artifact sources use Apache-2.0, as recorded in their model cards.
+Flash Next combines the [Qwen Community License 1.0](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE)
+source with [NVIDIA Open Model License](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/)
+weights. GLM's source weights use [MIT](https://huggingface.co/zai-org/GLM-5.3-Flash/blob/main/LICENSE).
+Model licenses are separate from NInfer's software license. Vendored dependencies retain their own
+license files under `third_party/`.

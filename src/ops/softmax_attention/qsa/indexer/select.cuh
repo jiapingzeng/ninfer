@@ -1,174 +1,230 @@
 #pragma once
 
-#include "ops/softmax_attention/qsa/indexer/arguments.h"
-#include "ops/common/cuda/reduce.cuh"
-
-#include <cub/block/block_reduce.cuh>
-#include <cub/block/block_scan.cuh>
+#include "ops/softmax_attention/qsa/indexer/plan.h"
+#include "ops/softmax_attention/qsa/indexer/work_map.cuh"
+#include "ops/softmax_attention/kernels/topk_512.cuh"
+#if NINFER_TARGET_RTX5090
+#    include "ops/softmax_attention/qsa/indexer/rtx5090/radix.cuh"
+#endif
 
 namespace ninfer::ops::detail::qsa {
 
-using IndexerScan   = cub::BlockScan<int, 256>;
-using IndexerReduce = cub::BlockReduce<std::uint64_t, 256>;
-
-struct IndexerRadixStorage {
-    union {
-        int histogram[8][256];
-        IndexerScan::TempStorage scan;
-        IndexerReduce::TempStorage reduce;
-    } temp;
-
-    std::uint64_t prefix, low, mask;
-    int shift, remaining, selected_count;
-};
-
-struct IndexerKeyMin {
-    __device__ std::uint64_t operator()(std::uint64_t a, std::uint64_t b) const {
-        return min(a, b);
-    }
-};
-
-struct IndexerKeyMax {
-    __device__ std::uint64_t operator()(std::uint64_t a, std::uint64_t b) const {
-        return max(a, b);
-    }
-};
-
-struct IndexerStoreKeys {
-    std::uint64_t* out;
-
-    __device__ void operator()(int rank, std::uint64_t key) const { out[rank] = key; }
-};
-
-struct IndexerStoreIds {
-    std::int32_t* out;
-
-    __device__ void operator()(int rank, std::uint64_t key) const {
-        out[rank] = common::id_from_order_key(key);
-    }
-};
-
-// Full radix selection over a unique score/id total order. Prefix refinement stops only
-// when exactly 512 keys are >= the prefix. No approximate local candidate truncation.
-template <int Items, class Store>
-__device__ void indexer_select_512(std::uint64_t (&keys)[Items], int count, IndexerRadixStorage& s,
-                                   Store store) {
-    const int tid = threadIdx.x;
-    if (count <= kIndexerSelected) {
-#pragma unroll
-        for (int j = 0; j < Items; ++j)
-            if (j * 256 + tid < count) store(j * 256 + tid, keys[j]);
-        return;
-    }
-    std::uint64_t lo = ~std::uint64_t(0), hi = 0;
-#pragma unroll
-    for (int j = 0; j < Items; ++j) {
-        if (keys[j]) lo = min(lo, keys[j]);
-        hi = max(hi, keys[j]);
-    }
-    lo = IndexerReduce(s.temp.reduce).Reduce(lo, IndexerKeyMin{});
-    if (tid == 0) s.low = lo;
-    __syncthreads();
-    hi = IndexerReduce(s.temp.reduce).Reduce(hi, IndexerKeyMax{});
-    if (tid == 0) {
-        s.shift     = ((63 - __clzll(s.low ^ hi)) / 8) * 8;
-        s.mask      = s.shift == 56 ? 0 : (~std::uint64_t(0) << (s.shift + 8));
-        s.prefix    = hi & s.mask;
-        s.remaining = kIndexerSelected;
-    }
-    __syncthreads();
-    for (int shift = s.shift; shift >= 0; shift -= 8) {
-        for (int i = tid; i < 8 * 256; i += 256) (&s.temp.histogram[0][0])[i] = 0;
-        __syncthreads();
-#pragma unroll
-        for (int j = 0; j < Items; ++j) {
-            const auto key = keys[j];
-            const int bin  = key && (key & s.mask) == s.prefix ? int((key >> shift) & 255) : 256;
-            const unsigned peers = __match_any_sync(0xffffffffu, bin);
-            if (bin < 256 && (tid % 32) == __ffs(peers) - 1)
-                atomicAdd(&s.temp.histogram[tid / 32][bin], __popc(peers));
-        }
-        __syncthreads();
-        int histogram = 0;
-#pragma unroll
-        for (int warp = 0; warp < 8; ++warp) histogram += s.temp.histogram[warp][tid];
-        __syncthreads();
-        int below, total;
-        IndexerScan(s.temp.scan).ExclusiveSum(histogram, below, total);
-        const int above     = total - below - histogram;
-        const int remaining = s.remaining;
-        __syncthreads();
-        if (above < remaining && above + histogram >= remaining) {
-            s.prefix |= std::uint64_t(tid) << shift;
-            s.remaining      = remaining - above;
-            s.selected_count = histogram;
-        }
-        __syncthreads();
-        if (s.selected_count == s.remaining) break;
-        if (tid == 0) s.mask |= std::uint64_t(255) << shift;
-        __syncthreads();
-    }
-    const auto threshold = s.prefix;
-    int kept             = 0;
-#pragma unroll
-    for (int j = 0; j < Items; ++j) kept += keys[j] >= threshold;
-    int rank;
-    IndexerScan(s.temp.scan).ExclusiveSum(kept, rank);
-#pragma unroll
-    for (int j = 0; j < Items; ++j)
-        if (keys[j] >= threshold) store(rank++, keys[j]);
-}
-
-template <int Partition>
-__global__
-__launch_bounds__(256) void indexer_partition_kernel(const __grid_constant__ IndexerArguments a) {
-    __shared__ IndexerJobs jobs;
-    __shared__ IndexerRadixStorage radix;
-    if (!jobs.build<1, Partition>(a)) return;
-    for (int job = blockIdx.x; job < jobs.prefix[jobs.groups]; job += gridDim.x) {
-        const int slot = jobs.group_for(job), part = job - jobs.prefix[slot];
-        const int first = part * Partition;
-        const int count = min(Partition, jobs.visible[slot] - first);
-        std::uint64_t keys[Partition / 256];
-#pragma unroll
-        for (int j = 0; j < Partition / 256; ++j) {
-            const int i = j * 256 + threadIdx.x;
-            keys[j]     = i < count
-                              ? common::score_id_order_key(
-                                a.scores[std::int64_t(slot) * a.columns + first + i], first + i)
-                              : 0;
-        }
-        // A discarded key already has 512 better keys in its own partition, so it cannot
-        // belong to the global Top512. Only the final partition can emit fewer than 512.
-        auto* out = a.candidates + (std::int64_t(slot) * a.partitions + part) * kIndexerSelected;
-        indexer_select_512(keys, count, radix, IndexerStoreKeys{out});
-        __syncthreads();
-    }
-}
-
-template <int Partition>
-__global__
-__launch_bounds__(256) void indexer_finish_kernel(const __grid_constant__ IndexerArguments a) {
-    __shared__ IndexerRadixStorage radix;
-    const int slot = blockIdx.x, tid = threadIdx.x, visible = a.visible(slot);
+template <class Arguments>
+__device__ __forceinline__ void indexer_store_all(const Arguments& a, std::int64_t slot,
+                                                  int visible) {
     const auto column = a.column(slot);
-    auto* out         = a.ids + column * kIndexerSelected;
-    if (tid == 0) a.counts[column] = min(visible, kIndexerSelected);
-    if (visible <= kIndexerSelected) {
-        for (int i = tid; i < visible; i += 256) out[i] = i;
+    const int tid     = threadIdx.x;
+    if (tid == 0) a.counts[column] = visible;
+    if (visible == 0) return;
+    auto* out      = a.ids + column * kIndexerSelected;
+    int vector_end = 0;
+    if (reinterpret_cast<std::uintptr_t>(out) % alignof(int4) == 0) {
+        vector_end = (visible / 4) * 4;
+        for (int i = 4 * tid; i < vector_end; i += 4 * 256)
+            reinterpret_cast<int4*>(out)[i / 4] = make_int4(i, i + 1, i + 2, i + 3);
+    }
+    for (int i = vector_end + tid; i < visible; i += 256) out[i] = i;
+}
+
+__global__
+__launch_bounds__(256) void indexer_select_all_kernel(const __grid_constant__ IndexerArguments a) {
+    const auto slots = std::int64_t(a.width) * a.batch;
+    for (std::int64_t slot = blockIdx.x; slot < slots; slot += gridDim.x)
+        indexer_store_all(a, slot, a.visible(slot));
+}
+
+__global__ __launch_bounds__(256) void indexer_select_all_ragged_kernel(
+    const __grid_constant__ RaggedIndexerArguments a) {
+    for (std::int64_t slot = blockIdx.x; slot < a.width; slot += gridDim.x)
+        indexer_store_all(a, slot, a.visible(slot));
+}
+
+inline void launch_indexer_select_all(RaggedIndexerArguments a, int workers, cudaStream_t stream) {
+    a.width = a.tokens;
+    indexer_select_all_ragged_kernel<<<workers, 256, 0, stream>>>(a);
+}
+
+__global__ void indexer_idle_kernel() {}
+
+inline void launch_indexer_select_all(IndexerArguments a, int workers, cudaStream_t stream,
+                                      int nodes = 3) {
+    indexer_select_all_kernel<<<workers, 256, 0, stream>>>(a);
+    for (int n = 1; n < nodes; ++n) indexer_idle_kernel<<<1, 1, 0, stream>>>();
+}
+
+template <int Partition>
+__device__ __forceinline__ void indexer_load_score_keys(std::uint64_t (&keys)[Partition / 256],
+                                                        const float* scores, int first, int count) {
+    // The short-partition store consumes the first count entries in striped order.
+    // For radix selection, key membership is independent of register ordering.
+    if (NINFER_TARGET_RTX5090 && count > kIndexerSelected) {
+#pragma unroll
+        for (int j = 0; j < Partition / 256; j += 4) {
+            const int i = 256 * j + 4 * threadIdx.x;
+            float4 values{};
+            if (i + 4 <= count) values = reinterpret_cast<const float4*>(scores)[i / 4];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float value = i + 4 <= count  ? (&values.x)[k]
+                                    : i + k < count ? scores[i + k]
+                                                    : 0;
+                keys[j + k] = i + k < count ? common::score_id_order_key(value, first + i + k) : 0;
+            }
+        }
         return;
     }
+#pragma unroll
+    for (int j = 0; j < Partition / 256; ++j) {
+        const int i = j * 256 + threadIdx.x;
+        keys[j]     = i < count ? common::score_id_order_key(scores[i], first + i) : 0;
+    }
+}
+
+template <bool ScoreArray, int Items, int Bits, int Copies, class Store>
+__device__ void indexer_select_keys(std::uint64_t (&keys)[Items], int count,
+                                    Top512Storage<Bits, Copies>& radix, Store store) {
+#if NINFER_TARGET_RTX5090
+    if constexpr (ScoreArray) {
+        indexer_select_top512(keys, count, radix, store);
+        return;
+    }
+#endif
+    select_top512(keys, count, radix, store);
+}
+
+template <int Bits, int Copies, bool Decode, class Arguments>
+__global__
+__launch_bounds__(256) void indexer_single_select_kernel(const __grid_constant__ Arguments a) {
+    __shared__ Top512Storage<Bits, Copies> radix;
+    const int slots = a.width * a.batch;
+    for (std::int64_t slot = blockIdx.x; slot < slots; slot += gridDim.x) {
+        const int visible = a.visible(slot);
+        if (visible <= kIndexerSelected) {
+            indexer_store_all(a, slot, visible);
+            continue;
+        }
+        const auto column = a.column(slot);
+        const auto select = [&]<int Extent>() {
+            std::uint64_t keys[Extent / 256];
+            indexer_load_score_keys<Extent>(keys, a.scores + slot * a.columns, 0, visible);
+            indexer_select_keys<true>(keys, visible, radix,
+                                      Top512StoreIds{a.ids + column * kIndexerSelected});
+        };
+        if (Decode && visible <= 1024)
+            select.template operator()<1024>();
+        else if (Decode && visible <= 2048)
+            select.template operator()<2048>();
+        else
+            select.template operator()<kIndexerPartition>();
+        if (threadIdx.x == 0) a.counts[column] = kIndexerSelected;
+        __syncthreads();
+    }
+}
+
+template <int Partition, bool ScoreArray = false, int Items, int Bits, int Copies, class Arguments>
+__device__ void indexer_store_partition(const Arguments& group, int slot, int part, int visible,
+                                        std::uint64_t (&keys)[Items],
+                                        Top512Storage<Bits, Copies>& radix) {
+    const int count = min(Partition, visible - part * Partition);
+    if (visible <= Partition) {
+        const auto column = group.column(slot);
+        indexer_select_keys<ScoreArray>(keys, count, radix,
+                                        Top512StoreIds{group.ids + column * kIndexerSelected});
+        if (threadIdx.x == 0) group.counts[column] = kIndexerSelected;
+    } else {
+        // A discarded key has 512 better keys in its own partition, so it
+        // cannot belong to the global Top512.
+        auto* out =
+            group.candidates + (std::int64_t(slot) * group.partitions + part) * kIndexerSelected;
+        indexer_select_keys<ScoreArray>(keys, count, radix, Top512StoreKeys{out});
+    }
+}
+
+template <int Partition, int Bits, int Copies, class Arguments>
+__device__ void indexer_select_partition(const Arguments& group, int slot, int part, int visible,
+                                         Top512Storage<Bits, Copies>& radix) {
+    const int first = part * Partition;
+    const int count = min(Partition, visible - first);
+    std::uint64_t keys[Partition / 256];
+    indexer_load_score_keys<Partition>(
+        keys, group.scores + std::int64_t(slot) * group.columns + first, first, count);
+    indexer_store_partition<Partition, true>(group, slot, part, visible, keys, radix);
+}
+
+template <int Partition, int Bits, int Copies, class Arguments>
+__global__
+__launch_bounds__(256) void indexer_partition_select(const __grid_constant__ Arguments a) {
+    const int slot = blockIdx.x / a.partitions, part = blockIdx.x % a.partitions;
+    const int visible = a.visible(slot);
+    if (visible <= kIndexerSelected || part * Partition >= visible) return;
+    __shared__ Top512Storage<Bits, Copies> radix;
+    indexer_select_partition<Partition>(a, slot, part, visible, radix);
+}
+
+template <int Partition, int Bits, int Copies, int MinBlocks, int MaxQueries, bool Reverse = false,
+          bool BatchedLoop = false, class Arguments = IndexerArguments>
+__global__
+__launch_bounds__(256,
+                  MinBlocks) void indexer_partition_kernel(const __grid_constant__ Arguments a) {
+    __shared__ std::conditional_t<Arguments::ragged, RaggedIndexerSlots<MaxQueries>,
+                                  IndexerJobs<MaxQueries>>
+        jobs;
+    __shared__ Top512Storage<Bits, Copies> radix;
+    for_each_indexer_job_group<MaxQueries, BatchedLoop>(
+        a, [&](const auto& group, int worker, int stride) {
+            if (!jobs.template build<1, Partition>(group)) return;
+            const int total = jobs.prefix[jobs.groups];
+            for (int step = worker; step < total; step += stride) {
+                const int job  = Reverse ? total - 1 - step : step;
+                const int slot = jobs.group_for(job), part = job - jobs.prefix[slot];
+                indexer_select_partition<Partition>(group, slot, part, jobs.visible[slot], radix);
+                __syncthreads();
+            }
+        });
+}
+
+template <int Partition, int Bits, int Copies, int MaxPartitions,
+          class Arguments = IndexerArguments>
+__global__ __launch_bounds__(256) void indexer_finish_kernel(const __grid_constant__ Arguments a) {
+    __shared__ Top512Storage<Bits, Copies> radix;
+    const int slot = blockIdx.x, tid = threadIdx.x, visible = a.visible(slot);
+    if (visible <= kIndexerSelected) {
+        indexer_store_all(a, slot, visible);
+        return;
+    }
+    if (visible <= Partition) return; // The partition kernel stored this row's final selection.
+
     const int parts = (visible + Partition - 1) / Partition;
-    const int count =
-        (parts - 1) * kIndexerSelected + min(kIndexerSelected, visible - (parts - 1) * Partition);
+    const int count = parts * kIndexerSelected;
+    // Mask the unwritten suffix of the last partition before reading reused scratch.
+    const int valid =
+        count - kIndexerSelected + min(kIndexerSelected, visible - (parts - 1) * Partition);
     const auto* input   = a.candidates + std::int64_t(slot) * a.partitions * kIndexerSelected;
-    constexpr int Items = (kIndexerMaxBlocks / Partition) * kIndexerSelected / 256;
+    constexpr int Items = MaxPartitions * kIndexerSelected / 256;
     std::uint64_t keys[Items];
 #pragma unroll
     for (int j = 0; j < Items; ++j) {
         const int i = j * 256 + tid;
-        keys[j]     = i < count ? input[i] : 0;
+        keys[j]     = i < valid ? input[i] : 0;
     }
-    indexer_select_512(keys, count, radix, IndexerStoreIds{out});
+    const auto column = a.column(slot);
+    if (tid == 0) a.counts[column] = kIndexerSelected;
+    select_top512(keys, count, radix, Top512StoreIds{a.ids + column * kIndexerSelected});
+}
+
+template <int Bits, int Copies, bool Decode = false, class Arguments>
+void launch_indexer_single_select(Arguments a, int workers, cudaStream_t stream, bool pad = true) {
+    indexer_single_select_kernel<Bits, Copies, Decode><<<workers, 256, 0, stream>>>(a);
+    if constexpr (!Arguments::ragged)
+        if (pad) indexer_idle_kernel<<<1, 1, 0, stream>>>();
+}
+
+template <int Bits, int Copies, int Partition = kIndexerPartition, class Arguments>
+void launch_indexer_finish(Arguments a, cudaStream_t stream) {
+    const int slots = a.width * a.batch;
+    if (a.partitions <= 4)
+        indexer_finish_kernel<Partition, Bits, Copies, 4><<<slots, 256, 0, stream>>>(a);
+    else
+        indexer_finish_kernel<Partition, Bits, Copies, 16><<<slots, 256, 0, stream>>>(a);
 }
 } // namespace ninfer::ops::detail::qsa

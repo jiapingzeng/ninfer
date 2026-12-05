@@ -1,3 +1,4 @@
+#include "ops/suite.h"
 #include "core/buffer.h"
 #include "ninfer/ops/moe.h"
 
@@ -91,10 +92,10 @@ struct Bank {
             weight_geometry(QType::NVFP4, QuantLayout::BatchedBlockScaleK16M128x4, dims);
         storage = HostBuffer(parent.geometry.bytes);
         for (int e = 0; e < E; ++e) divisors[e] = 1024.375F + ((e * 137 + seed) % 2048);
-        parent.device          = Device::cpu();
-        parent.data            = static_cast<const std::byte*>(storage.data());
-        parent.weight_divisors = divisors;
-        std::memcpy(static_cast<std::byte*>(storage.data()) + parent.geometry.divisor_offset,
+        parent.device        = Device::cpu();
+        parent.data          = static_cast<const std::byte*>(storage.data());
+        parent.matrix_scales = divisors;
+        std::memcpy(static_cast<std::byte*>(storage.data()) + parent.geometry.matrix_scale_offset,
                     divisors.data(), divisors.size() * sizeof(float));
         view = bind_weight_bank(
             parent,
@@ -184,7 +185,7 @@ void compare(const float* actual, const std::vector<double>& expected) {
 }
 
 void qualify(Fixture& f, CpuExecutor& executor, int tokens, int active, bool same,
-             ops::ExpertSubsetKind kind, int inactive_prefix = 0) {
+             ops::ExpertSubsetKind kind, int inactive_prefix = 0, bool absent_routes = false) {
     std::vector<std::uint16_t> input(std::size_t(H) * tokens);
     std::vector<int> ids(std::size_t(K) * tokens);
     std::vector<float> coefficients(ids.size());
@@ -201,13 +202,17 @@ void qualify(Fixture& f, CpuExecutor& executor, int tokens, int active, bool sam
         std::copy(f.inputs[pattern].begin(), f.inputs[pattern].end(),
                   input.begin() + std::size_t(t) * H);
         for (int j = 0; j < K; ++j) {
-            const int e        = inactive_prefix
-                                     ? (t < inactive_prefix || j > 0 ? j : 511)
-                                     : expert_ids[(j + (same ? 0 : t * 7)) % expert_ids.size()];
+            int e              = inactive_prefix ? (t < inactive_prefix || j > 0 ? j : 511)
+                                                 : expert_ids[(j + (same ? 0 : t * 7)) % expert_ids.size()];
             const auto slot    = std::size_t(t) * K + j;
             ids[slot]          = e;
             coefficients[slot] = j < active ? (j & 1 ? -0.07F : 0.113F) : 0;
-            if (kind == ops::ExpertSubsetKind::None ||
+            if (absent_routes && (t + 1 < tokens || j >= 2)) {
+                e                  = -1;
+                ids[slot]          = -1;
+                coefficients[slot] = 0;
+            }
+            if (e < 0 || kind == ops::ExpertSubsetKind::None ||
                 (kind == ops::ExpertSubsetKind::MaskOnes && !mask[e]) ||
                 (kind == ops::ExpertSubsetKind::MaskZeros && mask[e]))
                 continue;
@@ -271,7 +276,7 @@ void tiny_inputs(Fixture& f, CpuExecutor& executor) {
         m.decode_reference();
         bank->divisors.fill(1);
         std::memcpy(static_cast<std::byte*>(bank->storage.data()) +
-                        bank->parent.geometry.divisor_offset,
+                        bank->parent.geometry.matrix_scale_offset,
                     bank->divisors.data(), bank->divisors.size() * sizeof(float));
         for (int e : Bank::used_experts()) bank->publish(e, bank->matrices[e == 511]);
     }
@@ -322,10 +327,11 @@ void validation(Fixture& f, CpuExecutor& executor) {
     });
     MemoryArena small({storage.data(), cap - 1, Device::cpu()});
     weights.gate_up = f.gu.view;
-    rejects([&] {
+    try {
         ops::routed_swiglu(x, f.profile, weights, routes, {}, out, small,
                            executor.execution_view());
-    });
+        check(false, "accepted insufficient workspace");
+    } catch (const std::bad_alloc&) {}
     // Empty masks must not resolve even missing banks or their divisor metadata.
     std::array<int, E> zeros{};
     ops::routed_swiglu(
@@ -335,35 +341,102 @@ void validation(Fixture& f, CpuExecutor& executor) {
     check(std::all_of(static_cast<float*>(out.data), static_cast<float*>(out.data) + H,
                       [](float v) { return v == 0; }),
           "empty subset is not zero");
+    ids[0] = -2;
+    rejects(call);
+    ids[0] = -1;
+    call();
+    ids.fill(-1);
+    coefficients.fill(std::numeric_limits<float>::quiet_NaN());
+    weights = {};
+    std::fill_n(static_cast<float*>(out.data), H, -123.5F);
+    call();
+    check(std::all_of(static_cast<float*>(out.data), static_cast<float*>(out.data) + H,
+                      [](float v) { return v == 0; }),
+          "absent routes are not zero");
+    ops::routed_swiglu(
+        x, f.profile, {}, routes,
+        {ops::ExpertSubsetKind::MaskZeros, Tensor(zeros.data(), Device::cpu(), DType::I32, {E})},
+        out, arena, executor.execution_view());
 }
 } // namespace
 
-int main() {
-    try {
+int main(int argc, char** argv) {
+    using namespace ninfer::test;
+    OpSuite suite(false);
+
+    struct Case {
+        int tokens, active;
+        bool same;
+        ops::ExpertSubsetKind subset;
+        int workers = 8;
+    };
+
+    std::vector<Case> cases;
+    using ops::ExpertSubsetKind;
+    for (int t : {1, 2, 3, 4, 5, 6, 7, 8, 9, 72, 255, 256, 257})
+        cases.push_back({t, K, true, ExpertSubsetKind::All});
+    for (auto subset : {ExpertSubsetKind::All, ExpertSubsetKind::None, ExpertSubsetKind::MaskOnes,
+                        ExpertSubsetKind::MaskZeros})
+        cases.push_back({9, K, false, subset});
+    cases.push_back({3, 1, false, ExpertSubsetKind::MaskOnes, 1});
+    std::vector<OpCase> catalogue;
+    for (auto c : cases)
+        catalogue.push_back({"cpu_moe/nvfp4/t" + std::to_string(c.tokens) + "/active" +
+                                 std::to_string(c.active) + "/subset" +
+                                 std::to_string(int(c.subset)) + "/workers" +
+                                 std::to_string(c.workers) + (c.same ? "/same" : "/mixed"),
+                             {{"format", "nvfp4"}}});
+    suite.add(std::move(catalogue), [=](auto selected) {
         CpuTopology topology;
         const auto count = std::min<std::size_t>(8, cpu_worker_order(topology.info()).size());
-        CpuExecutor executor(topology, plan_cpu_team(topology.info(), count));
-        Fixture f;
-        for (int t : {1, 2, 3, 4, 5, 6, 7, 8, 9, 72, 255, 256, 257})
-            qualify(f, executor, t, K, true, ops::ExpertSubsetKind::All);
-        for (auto kind : {ops::ExpertSubsetKind::All, ops::ExpertSubsetKind::None,
-                          ops::ExpertSubsetKind::MaskOnes, ops::ExpertSubsetKind::MaskZeros})
-            qualify(f, executor, 9, K, false, kind);
+        CpuExecutor team(topology, plan_cpu_team(topology.info(), count));
         CpuExecutor single(topology, plan_cpu_team(topology.info(), 1));
-        qualify(f, single, 3, 1, false, ops::ExpertSubsetKind::MaskOnes);
-        const auto divisors = f.gu.divisors;
-        for (int e = 1; e < E; e += 2) f.gu.divisors[e] = std::numeric_limits<float>::quiet_NaN();
-        qualify(f, executor, 3, K, false, ops::ExpertSubsetKind::MaskOnes);
-        f.gu.divisors                = divisors;
-        f.profile.ffn.gate_up_policy = ops::LinearPolicy::A16Only;
-        f.profile.ffn.down_policy    = ops::LinearPolicy::AllowA8;
-        qualify(f, executor, 4, K, true, ops::ExpertSubsetKind::All);
-        qualify(f, executor, 257, K, false, ops::ExpertSubsetKind::MaskOnes, 256);
-        validation(f, executor);
-        tiny_inputs(f, executor);
-        std::cout << "CPU NVFP4 independent FP64 qualification passed\n";
-    } catch (const std::exception& e) {
-        std::cerr << e.what() << '\n';
-        return 1;
+        Fixture fixture;
+        for (auto i : selected) {
+            auto c = cases[i];
+            qualify(fixture, c.workers == 1 ? single : team, c.tokens, c.active, c.same, c.subset);
+        }
+        return 0;
+    });
+    enum class Recipe { InactiveDivisors, Policies, InactivePrefix, AbsentRoutes, Contract, Tiny };
+    for (auto [recipe, name] : {std::pair{Recipe::InactiveDivisors, "inactive_divisors"},
+                                {Recipe::Policies, "policies"},
+                                {Recipe::InactivePrefix, "inactive_prefix"},
+                                {Recipe::AbsentRoutes, "absent_routes"},
+                                {Recipe::Contract, "contract"},
+                                {Recipe::Tiny, "tiny"}}) {
+        std::vector<std::pair<std::string, std::string>> tags{{"format", "nvfp4"}};
+        if (recipe == Recipe::AbsentRoutes || recipe == Recipe::Contract)
+            tags.emplace_back("suite", "concurrency");
+        suite.add(
+            std::string("cpu_moe/nvfp4/") + name,
+            [=] {
+                CpuTopology topology;
+                CpuExecutor executor(
+                    topology, plan_cpu_team(topology.info(),
+                                            std::min<std::size_t>(
+                                                8, cpu_worker_order(topology.info()).size())));
+                Fixture f;
+                if (recipe == Recipe::InactiveDivisors) {
+                    for (int e = 1; e < E; e += 2)
+                        f.gu.divisors[e] = std::numeric_limits<float>::quiet_NaN();
+                    qualify(f, executor, 3, K, false, ExpertSubsetKind::MaskOnes);
+                } else if (recipe == Recipe::Policies) {
+                    f.profile.ffn.gate_up_policy = ops::LinearPolicy::A16Only;
+                    f.profile.ffn.down_policy    = ops::LinearPolicy::AllowA8;
+                    qualify(f, executor, 4, K, true, ExpertSubsetKind::All);
+                } else if (recipe == Recipe::InactivePrefix)
+                    qualify(f, executor, 257, K, false, ExpertSubsetKind::MaskOnes, 256);
+                else if (recipe == Recipe::AbsentRoutes) {
+                    qualify(f, executor, 257, K, false, ExpertSubsetKind::All, 0, true);
+                    qualify(f, executor, 9, K, false, ExpertSubsetKind::MaskOnes, 0, true);
+                } else if (recipe == Recipe::Contract)
+                    validation(f, executor);
+                else
+                    tiny_inputs(f, executor);
+                return 0;
+            },
+            std::move(tags));
     }
+    return suite.main(argc, argv);
 }

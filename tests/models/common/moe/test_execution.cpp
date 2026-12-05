@@ -1,6 +1,8 @@
-#include "models/common/moe/resources.h"
+#include "models/common/moe/offload/resources.h"
+#include "models/common/moe/offload/graph.h"
 #include "core/decode_graph.h"
-#include "models/common/moe/plan.h"
+#include "models/common/moe/offload/plan.h"
+#include "ninfer/ops/scalar.h"
 #include "ops/moe/fixture.h"
 
 #include <atomic>
@@ -11,15 +13,85 @@
 namespace {
 using namespace ninfer;
 using namespace ninfer::test;
-namespace shared = ninfer::models::moe;
-using shared::Partition;
-using shared::Bridge;
+namespace model_moe = ninfer::models::moe;
+namespace offload   = model_moe::offload;
+using offload::Partition;
+using offload::Bridge;
 using Clock    = std::chrono::steady_clock;
 using Kind     = ops::ExpertSubsetKind;
 using Epilogue = ops::MoeEpilogue;
 
 void require(bool value, const char* message) {
     if (!value) { throw std::runtime_error(message); }
+}
+
+class StreamGate {
+public:
+    explicit StreamGate(cudaStream_t stream) : stream_(stream) {
+        cuda_check(cudaLaunchHostFunc(
+                       stream_,
+                       [](void* pointer) {
+                           auto& open = *static_cast<std::atomic<bool>*>(pointer);
+                           while (!open.load(std::memory_order_acquire)) std::this_thread::yield();
+                       },
+                       &open_),
+                   "delay stream");
+        fallback_ = std::jthread([this](std::stop_token stop) {
+            const auto deadline = Clock::now() + std::chrono::milliseconds(20);
+            while (!stop.stop_requested() && Clock::now() < deadline)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            release();
+        });
+    }
+
+    ~StreamGate() {
+        release();
+        fallback_.request_stop();
+        fallback_.join();
+        (void)cudaStreamSynchronize(stream_);
+    }
+
+    void release() { open_.store(true, std::memory_order_release); }
+
+private:
+    cudaStream_t stream_;
+    std::atomic<bool> open_ = false;
+    std::jthread fallback_;
+};
+
+bool finish(const offload::PreparedExecution& prepared, Tensor& output,
+            ops::MoeTokenValidity validity) {
+    while (true) {
+        if (auto completed = offload::try_complete(prepared, output, validity)) return *completed;
+        std::this_thread::yield();
+    }
+}
+
+void qualify_partition(const DeviceContext& device) {
+    const std::array<std::int32_t, 2> initial{0, 2};
+    const std::array<ExpertKey, 2> next{{{{0}, 1}, {{0}, 3}}};
+    const std::array<ExpertKey, 2> last{{{{0}, 0}, {{0}, 1}}};
+    Partition partition({0}, 4, initial, device);
+    device.synchronize();
+    {
+        StreamGate gate(device.stream());
+        const bool accepted  = partition.try_update(next, device.execution_view());
+        const bool pending   = !partition.try_update(last, device.execution_view());
+        const auto view      = partition.view();
+        const auto* host     = static_cast<const std::int32_t*>(view.host_mask.data);
+        const bool unchanged = std::equal(partition.gpu_keys().begin(), partition.gpu_keys().end(),
+                                          next.begin(), next.end()) &&
+                               host[0] == 0 && host[1] == 1 && host[2] == 0 && host[3] == 1;
+        gate.release();
+        require(accepted && pending && unchanged,
+                "pending mask upload allowed its Host source to be overwritten");
+    }
+    require(partition.try_update(last, device.execution_view()),
+            "retired mask upload did not permit a new partition");
+    device.synchronize();
+    const auto mask = from_device<std::int32_t>(partition.view().device_mask.data, 4);
+    require(mask == std::vector<std::int32_t>({1, 1, 0, 0}),
+            "partition retry uploaded the wrong mask");
 }
 
 void publish(ExpertCache& cache, const ExpertCacheRequirements& req,
@@ -49,7 +121,12 @@ struct Call {
     GuardedDeviceBuffer output;
     Tensor destination;
     std::vector<double> expected;
+    std::vector<std::uint16_t> inactive_bits;
+    std::vector<int> valid_columns;
+    std::optional<DeviceBuffer> validity_storage;
+    ops::MoeTokenValidity validity;
     DecodeGraphExecutable graph;
+    std::unique_ptr<offload::LayerGraphExecutable> scheduled_graph;
 
     Call(moe::Fixture& fixture, int tokens, int pattern, Epilogue epilogue = Epilogue::AddResidual)
         : batch(fixture.batch(tokens, pattern)), device(batch), output(batch.residual.size() * 2),
@@ -61,9 +138,49 @@ struct Call {
         output.copy_from_host(initial.data(), output.bytes());
     }
 
+    void set_validity(std::vector<int> columns, int width, Epilogue epilogue) {
+        require(std::size_t(width) * columns.size() == std::size_t(device.x.ne[1]),
+                "test validity shape differs from input");
+        valid_columns = std::move(columns);
+        validity_storage.emplace(to_device(valid_columns));
+        validity     = {Tensor(validity_storage->span(), DType::I32, {int(valid_columns.size())}),
+                        width};
+        auto values  = batch.input;
+        auto initial = batch.residual;
+        inactive_bits.resize(initial.size());
+        for (int token = 0; token < device.x.ne[1]; ++token) {
+            if (token % width < valid_columns[token / width]) continue;
+            for (int row = 0; row < moe::kHidden; ++row) {
+                const auto i     = std::size_t(token) * moe::kHidden + row;
+                values[i]        = 0x7fc1;
+                initial[i]       = row % 2 ? 0x8000 : 0x7fc5;
+                inactive_bits[i] = epilogue == Epilogue::Write ? 0 : initial[i];
+                expected[i]      = 0;
+            }
+        }
+        cuda_check(
+            cudaMemcpy(device.x.data, values.data(), values.size() * 2, cudaMemcpyHostToDevice),
+            "seed inactive inputs");
+        output.copy_from_host(initial.data(), output.bytes());
+    }
+
     int verify(const std::string& label) {
-        return verify_reduction(label, from_device_bf16(destination.data, expected.size()),
-                                expected, moe::kCompleteA16) +
+        auto actual  = from_device_bf16(destination.data, expected.size());
+        int failures = 0;
+        if (validity.valid_columns.data) {
+            const auto bits = from_device<std::uint16_t>(destination.data, expected.size());
+            for (int token = 0; token < device.x.ne[1]; ++token) {
+                if (token % validity.tokens_per_row <
+                    valid_columns[token / validity.tokens_per_row])
+                    continue;
+                for (int row = 0; row < moe::kHidden; ++row) {
+                    const auto i = std::size_t(token) * moe::kHidden + row;
+                    if (bits[i] != inactive_bits[i]) ++failures;
+                    actual[i] = 0;
+                }
+            }
+        }
+        return failures + verify_reduction(label, actual, expected, moe::kCompleteA16) +
                output.verify_guards(label);
     }
 };
@@ -80,7 +197,8 @@ int qualify(QType down, const DeviceContext& device, const CpuTopology& topology
     description           = describe_expert_cache(sources, config);
     ExpertCache cache(sources, description, device, device.transfer_view());
     const auto& weights = fixture.weights();
-    shared::Parameters parameters{fixture.profile(), weights.control, weights.shared, {0}, {}, {}};
+    model_moe::Parameters parameters{
+        fixture.profile(), weights.control, weights.shared, {0}, {}, {}};
     const auto team = plan_cpu_team(
         topology.info(), std::min<std::size_t>(4, cpu_worker_order(topology.info()).size()));
     std::vector<std::int32_t> ids(moe::kExperts), half;
@@ -91,13 +209,13 @@ int qualify(QType down, const DeviceContext& device, const CpuTopology& topology
     Partition mixed({0}, moe::kExperts, half, device), none({0}, moe::kExperts, {}, device),
         all({0}, moe::kExperts, ids, device), other({1}, moe::kExperts, ids, device);
     auto requirements =
-        shared::describe_execution(parameters.profile, Kind::MaskOnes, epilogue, 1, 1024);
+        offload::describe_execution(parameters.profile, Kind::MaskOnes, epilogue, 1, 1024);
     for (auto kind : {Kind::All, Kind::None}) {
         requirements.include(
-            shared::describe_execution(parameters.profile, kind, epilogue, 1, 1024));
+            offload::describe_execution(parameters.profile, kind, epilogue, 1, 1024));
     }
     const auto all_requirements =
-        shared::describe_execution(parameters.profile, Kind::All, epilogue, 1, 128);
+        offload::describe_execution(parameters.profile, Kind::All, epilogue, 1, 128);
     require(all_requirements.pinned_frame_bytes == 0 && all_requirements.device_frame_bytes == 0 &&
                 all_requirements.cpu_workspace_bytes == 0,
             "All-GPU MoE reserved CPU resources");
@@ -107,39 +225,53 @@ int qualify(QType down, const DeviceContext& device, const CpuTopology& topology
     MemoryArena workspace(workspace_storage.span());
     int failures       = 0;
     const auto execute = [&](Call& call, const Partition& partition,
-                             shared::ExecutionView execution) {
+                             offload::ExecutionView execution, bool delayed = false) {
         std::optional<ExpertCacheUse> use;
         if (partition.gpu_kind() != Kind::None) {
             use = cache.acquire(partition.gpu_keys(), execution.cuda);
             if (!use) throw std::logic_error("GPU assignment was not published");
         }
         try {
-            if (graph) {
-                const auto prepared = shared::prepare_execution(
-                    parameters, partition.view(), sources[0], cache.view({0}), epilogue,
-                    call.device.x.ne[1], execution);
-                if (!call.graph.ready()) {
-                    DecodeGraphDefinition definition;
-                    definition.capture(execution.cuda.stream(), [&] {
-                        shared::enqueue_gpu(call.device.x, prepared, call.destination, workspace,
-                                            shared::GpuSubmission::Capture);
-                    });
-                    call.graph.instantiate(definition);
-                }
-                call.graph.launch(execution.cuda.stream());
-                (void)shared::complete(prepared, call.destination);
-            } else {
-                shared::execute(call.device.x, parameters, partition.view(), sources[0],
-                                cache.view({0}), epilogue, call.destination, workspace, execution);
+            const auto prepared = offload::prepare_execution(parameters, partition.view(),
+                                                             sources[0], cache.view({0}), epilogue,
+                                                             call.device.x.ne[1], execution);
+            if (graph && !call.graph.ready()) {
+                DecodeGraphDefinition definition;
+                definition.capture(execution.cuda.stream(), [&] {
+                    offload::enqueue_gpu(call.device.x, prepared, call.destination, call.validity,
+                                         workspace, offload::GpuSubmission::Capture);
+                });
+                call.graph.instantiate(definition);
             }
+            std::optional<StreamGate> gate;
+            if (delayed)
+                gate.emplace(graph ? execution.cuda.stream() : execution.host->transfer.stream());
+            if (graph) {
+                call.graph.launch(execution.cuda.stream());
+            } else {
+                offload::enqueue_gpu(call.device.x, prepared, call.destination, call.validity,
+                                     workspace, offload::GpuSubmission::Eager);
+            }
+            if (gate) {
+                const auto ready = offload::try_complete(prepared, call.destination, call.validity);
+                gate->release();
+                require(!ready,
+                        "MoE completion waited for delayed D2H instead of returning pending");
+                gate.reset();
+            }
+            const bool cpu_work = finish(prepared, call.destination, call.validity);
+            if (!call.valid_columns.empty() &&
+                std::all_of(call.valid_columns.begin(), call.valid_columns.end(),
+                            [](int count) { return count == 0; }))
+                require(!cpu_work, "inactive MoE tokens entered CPU execution");
         } catch (...) {
             if (use) cache.release(*use, execution.cuda);
             throw;
         }
         if (use) cache.release(*use, execution.cuda);
     };
-    const auto run = [&](Call& call, const Partition& partition) {
-        execute(call, partition, execution);
+    const auto run = [&](Call& call, const Partition& partition, bool delayed = false) {
+        execute(call, partition, execution, delayed);
         require(workspace.used() == 0 && execution.host->workspace.used() == 0,
                 "MoE leaked an arena scope");
     };
@@ -190,6 +322,17 @@ int qualify(QType down, const DeviceContext& device, const CpuTopology& topology
     resources.synchronize();
     failures += cpu_only.verify("CPU routed plus GPU shared");
 
+    Call mixed_prefix(fixture, 18, 0, epilogue);
+    mixed_prefix.set_validity({0, 1, 2, 0, 2, 1, 0, 1, 2}, 2, epilogue);
+    run(mixed_prefix, mixed);
+    resources.synchronize();
+    failures += mixed_prefix.verify("mixed MoE prefixes");
+    Call empty_prefix(fixture, 18, 0, epilogue);
+    empty_prefix.set_validity(std::vector<int>(9, 0), 2, epilogue);
+    run(empty_prefix, none);
+    resources.synchronize();
+    failures += empty_prefix.verify("inactive CPU and shared MoE");
+
     // The same fixed partial partition sees batches with zero/all CPU assignments.
     std::vector<int> selected;
     for (int e : fixture.logical(0).route.ids) { selected.push_back(e); }
@@ -225,20 +368,38 @@ int qualify(QType down, const DeviceContext& device, const CpuTopology& topology
     publish(cache, description, mixed.gpu_keys());
     std::array<std::unique_ptr<Call>, 2> delayed{std::make_unique<Call>(fixture, 128, 1, epilogue),
                                                  std::make_unique<Call>(fixture, 1, 2, epilogue)};
-    std::atomic<bool> open = false;
-    cuda_check(cudaLaunchHostFunc(
-                   execution.host->transfer.stream(),
-                   [](void* pointer) {
-                       auto& gate = *static_cast<std::atomic<bool>*>(pointer);
-                       while (!gate.load(std::memory_order_acquire)) { std::this_thread::yield(); }
-                   },
-                   &open),
-               "delay bridge");
-    std::jthread opener([&] {
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        open.store(true, std::memory_order_release);
-    });
-    for (auto& call : delayed) { run(*call, mixed); }
+    if (!graph) {
+        auto& call = *delayed[0];
+        auto use   = cache.acquire(mixed.gpu_keys(), execution.cuda);
+        require(use.has_value(), "discard fixture assignment was not published");
+        const auto prepared =
+            offload::prepare_execution(parameters, mixed.view(), sources[0], cache.view({0}),
+                                       epilogue, call.device.x.ne[1], execution);
+        CudaCompletionEvent compute_done(device);
+        StreamGate gate(execution.host->transfer.stream());
+        offload::enqueue_gpu(call.device.x, prepared, call.destination, {}, workspace,
+                             offload::GpuSubmission::Eager);
+        cache.release(*use, execution.cuda);
+        // Retire GPU arithmetic first so it cannot hide a missing transfer dependency.
+        compute_done.record(execution.cuda.stream());
+        compute_done.synchronize();
+        const auto completed = offload::try_complete(prepared, call.destination, {});
+        offload::enqueue_discard(prepared);
+        compute_done.record(execution.cuda.stream());
+        const auto deadline = Clock::now() + std::chrono::milliseconds(2);
+        bool retired        = false;
+        do {
+            retired = compute_done.ready();
+            if (!retired) std::this_thread::yield();
+        } while (!retired && Clock::now() < deadline);
+        gate.release();
+        compute_done.synchronize();
+        require(!completed && !retired,
+                "discard retired the compute frame before its delayed input transfer");
+        call.output.copy_from_host(call.batch.residual.data(), call.output.bytes());
+    }
+    run(*delayed[0], mixed, true);
+    run(*delayed[1], mixed);
     resources.synchronize();
     for (auto& call : delayed) { failures += call->verify("delayed bridge/reused frame"); }
 
@@ -272,10 +433,10 @@ int qualify(QType down, const DeviceContext& device, const CpuTopology& topology
 
 void qualify_allocation() {
     for (const auto heterogeneous : {false, true}) {
-        shared::Plan plan;
+        offload::Plan plan;
         std::size_t total = 0, largest = 0;
         for (std::uint32_t i = 0; i < 4; ++i) {
-            shared::LayerPlan layer;
+            offload::LayerPlan layer;
             layer.spec.bank                   = {i};
             layer.spec.profile.routed.experts = 8;
             for (std::uint32_t e = 0; e < 8; ++e) layer.spec.priority.push_back(7 - e);
@@ -288,7 +449,7 @@ void qualify_allocation() {
         }
         for (std::size_t capacity = 0; capacity <= total + 256; capacity += 256) {
             plan.cache.config.capacity_bytes = capacity;
-            const bool feasible              = shared::plan_cache(plan);
+            const bool feasible              = offload::plan_cache(plan);
             require(feasible == (capacity >= largest), "streaming capacity admission differs");
             if (!feasible) continue;
             const auto fixed        = plan.cache.config.fixed_bytes;
@@ -339,6 +500,57 @@ void qualify_allocation() {
     }
 }
 
+void qualify_flat_mixers(const DeviceContext& device, offload::Resources& resources,
+                         ExpertBankId bank, moe::Fixture& fixture, Epilogue epilogue,
+                         MemoryArena& workspace) {
+    const auto cuda = device.execution_view();
+    GuardedDeviceBuffer marker_storage(5 * sizeof(std::int32_t));
+    const auto marker = [&](std::size_t index) {
+        return Tensor(
+            marker_storage.span().subspan(index * sizeof(std::int32_t), sizeof(std::int32_t)),
+            DType::I32, {1});
+    };
+    const auto increment = [&](std::size_t index) {
+        auto value = marker(index);
+        ops::increment_i32_scalar(value, cuda);
+    };
+    std::array<DecodeGraphKernelPatch, 2> patches;
+    for (std::size_t i = 0; i < patches.size(); ++i)
+        patches[i].capture(cuda.stream(), [&] { increment(3 + i); });
+    Call call(fixture, 1, 0, epilogue);
+    const auto activity = resources.begin(1, 1);
+    for (std::size_t count = 0; count <= patches.size(); ++count) {
+        offload::LayerGraphDefinition definition;
+        definition.validity = call.validity;
+        offload::capture_layer(
+            definition, resources, bank, cuda, {1, 1},
+            [&](const model_moe::MixerSliceRecorder& record) {
+                increment(0);
+                for (std::size_t i = 0; i < count; ++i) record([&] { increment(1 + i); });
+            },
+            [&](const offload::PreparedExecution& prepared) {
+                offload::enqueue_gpu(call.device.x, prepared, call.destination, call.validity,
+                                     workspace, offload::GpuSubmission::Capture);
+            });
+        require(definition.plan.steady.has_value(), "flat mixer fixture requires a steady graph");
+        offload::LayerGraphExecutable graph(definition);
+        graph.upload(cuda.stream());
+        // Calibration executes both the standalone mixer and the steady graph.
+        for (std::size_t installed = 0; installed <= count; ++installed) {
+            if (installed) graph.update_mixer_slice(installed - 1, patches[installed - 1]);
+            CUDA_CHECK(
+                cudaMemsetAsync(marker_storage.data(), 0, marker_storage.bytes(), cuda.stream()));
+            if (!graph.start(resources, bank, call.destination, cuda))
+                while (!graph.poll()) std::this_thread::yield();
+            resources.synchronize();
+            std::vector<std::int32_t> expected{2, 0, 0, 0, 0};
+            for (std::size_t i = 0; i < count; ++i) expected[(i < installed ? 3 : 1) + i] = 2;
+            require(from_device<std::int32_t>(marker_storage.data(), expected.size()) == expected,
+                    "slice patch did not update both mixers independently");
+        }
+    }
+}
+
 int qualify_schedule(const DeviceContext& device, const CpuTopology& topology,
                      std::uint32_t bank_capacity, bool one_large_layer = false, bool graph = false,
                      bool calibration = false) {
@@ -350,17 +562,17 @@ int qualify_schedule(const DeviceContext& device, const CpuTopology& topology,
     const std::array sources{ha.source(), hb.source(), ha.source(), hb.source()};
     const std::array<moe::Fixture*, 4> fixtures{&a, &a, &b, &b};
     const std::array<ExpertBankId, 4> order{{{2}, {0}, {3}, {1}}};
-    std::array<shared::Parameters, 4> parameters;
-    std::array<const shared::Parameters*, 4> inputs;
-    std::vector<shared::LayerSpec> specs;
-    shared::ExecutionRequirements bridge;
+    std::array<model_moe::Parameters, 4> parameters;
+    std::array<const model_moe::Parameters*, 4> inputs;
+    std::vector<model_moe::LayerSpec> specs;
+    offload::ExecutionRequirements bridge;
     const auto layout        = describe_expert_cache(sources, {});
     std::size_t largest_bank = 0;
     for (std::uint32_t i = 0; i < 4; ++i) {
         const auto& weights = fixtures[i]->weights();
         parameters[i] = {fixtures[i]->profile(), weights.control, weights.shared, order[i], {}, {}};
         inputs[i]     = &parameters[i];
-        shared::LayerSpec spec;
+        model_moe::LayerSpec spec;
         spec.bank     = order[i];
         spec.profile  = parameters[i].profile;
         spec.epilogue = i % 2 ? Epilogue::Write : Epilogue::AddResidual;
@@ -376,10 +588,10 @@ int qualify_schedule(const DeviceContext& device, const CpuTopology& topology,
                 spec.priority.push_back(e);
         }
         const auto kind = Kind::MaskOnes;
-        bridge.include(shared::describe_execution(parameters[i].profile, kind, spec.epilogue, 1,
-                                                  spec.hybrid.max_tokens));
+        bridge.include(offload::describe_execution(parameters[i].profile, kind, spec.epilogue, 1,
+                                                   std::max(spec.hybrid.max_tokens, 9)));
         bridge.include(
-            shared::describe_execution(parameters[i].profile, Kind::All, spec.epilogue, 1, 1024));
+            offload::describe_execution(parameters[i].profile, Kind::All, spec.epilogue, 1, 1024));
         largest_bank =
             std::max(largest_bank, moe::kExperts * layout.banks[order[i].index].entry_bytes);
         specs.push_back(std::move(spec));
@@ -387,7 +599,7 @@ int qualify_schedule(const DeviceContext& device, const CpuTopology& topology,
     std::vector<ExpertBankCacheSpec> bank_specs;
     for (const auto& source : sources)
         bank_specs.push_back({source.gate_up.layout, source.down.layout, false});
-    auto plan    = std::make_shared<shared::Plan>(shared::describe_plan(bank_specs, specs));
+    auto plan    = std::make_shared<offload::Plan>(offload::describe_plan(bank_specs, specs));
     plan->bridge = bridge;
     ExpertCacheConfig config;
     // Exercise both one-window admission and double buffering.
@@ -395,49 +607,110 @@ int qualify_schedule(const DeviceContext& device, const CpuTopology& topology,
     config.upload_slots       = 12;
     config.max_in_flight_uses = 5;
     plan->cache               = describe_expert_cache(sources, config);
-    require(shared::plan_cache(*plan), "schedule fixture has insufficient capacity");
+    require(offload::plan_cache(*plan), "schedule fixture has insufficient capacity");
     plan->team = plan_cpu_team(topology.info(),
                                std::min<std::size_t>(4, cpu_worker_order(topology.info()).size()));
-    shared::Resources resources(plan, inputs, sources, device,
-                                calibration ? shared::ResourcePurpose::GraphCalibration
-                                            : shared::ResourcePurpose::Execution);
-    std::optional<shared::Resources::Preparation> preparation;
+    offload::Resources resources(plan, inputs, sources, device,
+                                 calibration ? model_moe::ResourcePurpose::GraphCalibration
+                                             : model_moe::ResourcePurpose::Execution);
+    std::optional<offload::Resources::Preparation> preparation;
     if (calibration) preparation.emplace(resources);
     require(resources.cache_usage().ready_cache_bytes == (calibration ? 0 : plan->target_bytes),
             "startup returned before the initial expert cache became ready");
     GuardedDeviceBuffer storage(plan->bridge.gpu_workspace_bytes);
     MemoryArena workspace(storage.span());
-    int failures = 0;
-    for (const int tokens : {1, 1, 8, 8, 9, 48, 1024, 1, 1, 8, 9, 1}) {
+    if (graph && calibration)
+        qualify_flat_mixers(device, resources, order[0], a, plan->layers[0].spec.epilogue,
+                            workspace);
+    int failures      = 0;
+    bool check_cancel = !graph && bank_capacity == 1 && !one_large_layer;
+    for (const auto [tokens, active] : std::array<std::pair<int, int>, 14>{{{1, 1},
+                                                                            {1, 1},
+                                                                            {8, 8},
+                                                                            {9, 8},
+                                                                            {9, 9},
+                                                                            {9, 8},
+                                                                            {48, 48},
+                                                                            {1024, 1024},
+                                                                            {1, 1},
+                                                                            {1, 1},
+                                                                            {8, 8},
+                                                                            {9, 9},
+                                                                            {9, 8},
+                                                                            {1, 1}}}) {
         std::array<std::unique_ptr<Call>, 4> calls;
         for (std::size_t i = 0; i < calls.size(); ++i) {
             calls[i] =
                 std::make_unique<Call>(*fixtures[i], tokens, i % 3, plan->layers[i].spec.epilogue);
+            if (active < tokens)
+                calls[i]->set_validity({active}, tokens, plan->layers[i].spec.epilogue);
+        }
+        if (check_cancel) {
+            const auto cpu_activity = resources.begin(tokens, active);
+            auto& call              = *calls[0];
+            {
+                StreamGate gate(device.stream());
+                const bool completed = resources.start(order[0], call.device.x, call.destination,
+                                                       call.validity, workspace, {});
+                resources.cancel();
+                const bool idle = resources.poll();
+                gate.release();
+                require(!completed && idle, "cancel did not discard pending MoE completion");
+            }
+            resources.synchronize();
+            call.output.copy_from_host(call.batch.residual.data(), call.output.bytes());
+            check_cancel = false;
         }
         {
-            const auto cpu_activity = resources.begin(tokens);
+            const auto cpu_activity = resources.begin(tokens, active);
             for (std::size_t i = 0; i < calls.size(); ++i) {
-                resources.before_layer(order[i]);
-                if (graph) {
+                if (graph && !calibration) {
+                    auto& call = *calls[i];
+                    offload::LayerGraphDefinition definition;
+                    definition.validity = call.validity;
+                    offload::capture_layer(
+                        definition, resources, order[i], device.execution_view(),
+                        {tokens, tokens == 9 ? 8 : tokens},
+                        [](const model_moe::MixerSliceRecorder&) {},
+                        [&](const offload::PreparedExecution& prepared) {
+                            offload::enqueue_gpu(call.device.x, prepared, call.destination,
+                                                 call.validity, workspace,
+                                                 offload::GpuSubmission::Capture);
+                        });
+                    call.scheduled_graph =
+                        std::make_unique<offload::LayerGraphExecutable>(definition);
+                    if (!call.scheduled_graph->start(resources, order[i], call.destination,
+                                                     device.execution_view()))
+                        while (!call.scheduled_graph->poll()) std::this_thread::yield();
+                } else if (graph) {
+                    while (!resources.try_before_layer(order[i])) std::this_thread::yield();
                     auto& call          = *calls[i];
-                    const auto prepared = calibration && tokens <= 8
-                                              ? resources.prepare_calibration_layer(
-                                                    order[i], i % 3 == 0   ? Kind::All
-                                                              : i % 3 == 1 ? Kind::None
-                                                                           : Kind::MaskOnes)
-                                              : resources.prepare_layer(order[i]);
+                    const auto prepared = [&] {
+                        if (calibration && tokens <= 8)
+                            return resources.prepare_calibration_layer(
+                                order[i], i % 3 == 0   ? Kind::All
+                                          : i % 3 == 1 ? Kind::None
+                                                       : Kind::MaskOnes);
+                        while (true) {
+                            if (auto ready = resources.try_prepare_layer(order[i]))
+                                return std::move(*ready);
+                            std::this_thread::yield();
+                        }
+                    }();
                     DecodeGraphDefinition definition;
                     definition.capture(device.stream(), [&] {
-                        shared::enqueue_gpu(call.device.x, prepared, call.destination, workspace,
-                                            shared::GpuSubmission::Capture);
+                        offload::enqueue_gpu(call.device.x, prepared, call.destination,
+                                             call.validity, workspace,
+                                             offload::GpuSubmission::Capture);
                     });
                     call.graph.instantiate(definition);
                     call.graph.launch(device.stream());
                     resources.gpu_submitted(order[i]);
-                    resources.finish_layer(shared::complete(prepared, call.destination));
+                    resources.finish_layer(finish(prepared, call.destination, call.validity));
                 } else {
-                    resources.execute(order[i], calls[i]->device.x, calls[i]->destination,
-                                      workspace, {});
+                    if (!resources.start(order[i], calls[i]->device.x, calls[i]->destination,
+                                         calls[i]->validity, workspace, {}))
+                        while (!resources.poll()) std::this_thread::yield();
                 }
             }
         }
@@ -456,7 +729,7 @@ int qualify_schedule(const DeviceContext& device, const CpuTopology& topology,
 
 namespace {
 void qualify_top10_bridge_routes(const DeviceContext& device, const CpuTopology& topology) {
-    shared::Parameters p;
+    model_moe::Parameters p;
     p.bank           = {0};
     p.profile.routed = {{2560, 640, QType::NVFP4, QType::NVFP4, QuantLayout::BlockScaleK16M128x4,
                          QuantLayout::BlockScaleK16M128x4, ops::LinearPolicy::AllowA4,
@@ -477,7 +750,7 @@ void qualify_top10_bridge_routes(const DeviceContext& device, const CpuTopology&
     weight.n = weight.shape[0] = weight.padded_shape[0] = 513;
     weight.k = weight.shape[1] = weight.padded_shape[1] = 2560;
     const auto requirements =
-        shared::describe_execution(p.profile, Kind::None, Epilogue::Write, 1, 9);
+        offload::describe_execution(p.profile, Kind::None, Epilogue::Write, 1, 9);
     Bridge bridge(requirements, topology, plan_cpu_team(topology.info(), 1), device);
     GuardedDeviceBuffer scratch(requirements.gpu_workspace_bytes);
     MemoryArena workspace(scratch.span());
@@ -486,13 +759,13 @@ void qualify_top10_bridge_routes(const DeviceContext& device, const CpuTopology&
     parent.device = Device::cpu();
     const ExpertBankSource source{{&parent, {}}, {&parent, {}}, {}, {}};
     const ExpertBankDeviceView bank{{}, {}, 512, device.device()};
-    const shared::PartitionView partition{{0}, 512, Kind::None, {}, {}};
+    const offload::PartitionView partition{{0}, 512, Kind::None, {}, {}};
     for (int tokens : {1, 3, 8, 9}) {
-        auto prepared = shared::prepare_execution(p, partition, source, bank, Epilogue::Write,
-                                                  tokens, bridge.execution_view());
+        auto prepared = offload::prepare_execution(p, partition, source, bank, Epilogue::Write,
+                                                   tokens, bridge.execution_view());
         auto x = Tensor(inputs.span().subspan(0, 2560 * tokens * 2), DType::BF16, {2560, tokens});
         ops::topk_softmax_route(x, {2560, 512, 10}, p.control, prepared.frame.device_routes,
-                                prepared.frame.shared, workspace, device.execution_view());
+                                prepared.frame.shared, {}, workspace, device.execution_view());
         device.synchronize();
         const auto ids = from_device<int>(prepared.frame.device_routes.ids.data, 10 * tokens);
         const auto coefficients =
@@ -518,6 +791,7 @@ int main() {
         qualify_allocation();
         CpuTopology topology;
         auto& device = cuda_environment().context;
+        qualify_partition(device);
         qualify_top10_bridge_routes(device, topology);
         int failures = 0;
         for (const auto down : {QType::Q5_G64_FP16, QType::Q6_G64_FP16}) {

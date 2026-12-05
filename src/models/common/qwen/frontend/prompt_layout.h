@@ -16,15 +16,15 @@ struct MessageLayout {
 struct PromptLayout {
     std::vector<MessageLayout> messages;
     std::vector<MediaPlaceholderByteSpec> media_placeholders;
-    std::vector<std::size_t> execution_boundaries;
     bool starts_in_reasoning = false;
 };
 
 [[nodiscard]] PromptLayout inspect_prompt_layout(const text::TemplateOutput& rendered,
-                                                 std::span<const Modality> media);
-[[nodiscard]] std::optional<text::ByteSpan>
-unique_output_region(const text::TemplateOutput& rendered, std::uint32_t tag);
-[[nodiscard]] std::optional<std::size_t> source_boundary(const text::TemplateOutput& rendered,
-                                                         std::uint32_t tag, std::size_t offset);
+                                                 std::span<const models::frontend::Modality> media,
+                                                 std::span<const std::size_t> media_order = {});
 
+// Tagged empty strings mark the start of a segment without changing the rendered prompt.
+[[nodiscard]] std::vector<std::size_t> extract_segment_boundaries(text::TemplateOutput& output,
+                                                                  std::uint32_t control_tag,
+                                                                  std::uint32_t data_tag);
 } // namespace ninfer::models::qwen::frontend

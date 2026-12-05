@@ -10,6 +10,7 @@ namespace ninfer::ops::detail {
 void validate_route_profile(const RouteProfile& profile);
 void validate_expert_profile(const RoutedSwiGLUProfile& profile);
 void validate_shared_profile(const SwiGLUProfile& profile, int hidden);
+void validate_scaled_shared_profile(const SwiGLUProfile& shared, const RoutedSwiGLUProfile& routed);
 void validate_moe_profile(const MoeProfile& profile);
 void validate_interval(int first, int last);
 void validate_subset_kind(ExpertSubsetKind kind);
@@ -19,14 +20,17 @@ class MoeOperands {
 public:
     MoeOperands(const char* operation, CudaExecutionView execution);
     int input(const Tensor& x, int hidden);
+    void validity(const MoeTokenValidity&, int tokens);
     void output(const Tensor& y, int hidden, int tokens, MoeEpilogue epilogue);
     void control(const Weight& control, const RouteProfile& profile);
+    void sigmoid_control(const Weight& control, const RouteProfile& profile);
     void routes(const ExpertRoutes& routes, int top_k, int tokens, bool writing);
     void coefficient(const Tensor& value, int tokens, bool writing);
     void subset(ExpertSubset subset, int experts);
     void experts(const CudaSwiGLUExperts& weights, const RoutedSwiGLUProfile& profile);
-    void shared(const SwiGLUWeights& weights, int hidden);
-    void workspace(const MemoryArena& workspace, std::size_t bytes);
+    void shared(const SwiGLUWeights& weights, const SwiGLUProfile& profile);
+    void unscaled_shared(const SwiGLUWeights& weights, const SwiGLUProfile& profile);
+    void workspace(ConstMemorySpan scratch);
     void finish() const;
 
 private:

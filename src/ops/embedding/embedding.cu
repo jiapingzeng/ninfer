@@ -1,5 +1,6 @@
 #include "ninfer/ops/embedding.h"
 #include "core/device.h"
+#include "core/platform.h"
 #include "ops/common/host/operands.h"
 #include "ops/common/numeric/math.h"
 #include "ops/embedding/kernel.cuh"
@@ -147,9 +148,8 @@ void require_q8_metadata(const Weight& table, const Tensor& out) {
 }
 
 void require_fp8_metadata(const Weight& table, const Tensor& out) {
-    constexpr std::int32_t kVocabulary = 248320;
-    constexpr std::int32_t kHidden     = 5120;
-    if (table.n != kVocabulary || table.k != kHidden || out.ne[0] != kHidden) {
+    if (table.n != kernels::kEmbedGatherFp8Vocab || table.k != out.ne[0] ||
+        (table.k != kernels::kEmbedGatherFp8D && table.k != kernels::kEmbedGatherFp8D2048)) {
         throw std::invalid_argument("embedding: unsupported FP8 table shape");
     }
     if ((reinterpret_cast<std::uintptr_t>(out.data) &
@@ -178,10 +178,44 @@ int linear_grid(std::int64_t count) {
     return static_cast<int>(std::max<std::int64_t>(1, common::div_up(count, std::int64_t{kBlock})));
 }
 
-void launch_bf16(const Tensor& ids, const Weight& table, Tensor& out, cudaStream_t stream) {
+void launch_bf16_scalar(const Tensor& ids, const Weight& table, Tensor& out, cudaStream_t stream) {
     kernels::embed_gather_dense_kernel<<<linear_grid(out.numel()), kBlock, 0, stream>>>(
         static_cast<const std::int32_t*>(ids.data), static_cast<const __nv_bfloat16*>(table.qdata),
         static_cast<__nv_bfloat16*>(out.data), out.ne[0], ids.ne[0]);
+}
+
+#if NINFER_TARGET_SPARK
+void launch_bf16_d2560(const Tensor& ids, const Weight& table, Tensor& out, cudaStream_t stream) {
+    kernels::embed_gather_bf16_d2560_kernel<5, 64><<<ids.ne[0] * 5, 64, 0, stream>>>(
+        static_cast<const std::int32_t*>(ids.data), static_cast<const uint4*>(table.qdata),
+        static_cast<uint4*>(out.data));
+}
+
+void launch_bf16_d4096(const Tensor& ids, const Weight& table, Tensor& out, cudaStream_t stream) {
+    constexpr int Blocks = 2, Threads = 128;
+    constexpr auto MaxRows = std::numeric_limits<int>::max() / Blocks;
+    for (std::int64_t row = 0; row < ids.ne[0]; row += MaxRows) {
+        const auto count = static_cast<unsigned>(std::min<std::int64_t>(MaxRows, ids.ne[0] - row));
+        kernels::embed_gather_bf16_d4096_kernel<Blocks, Threads>
+            <<<count * Blocks, Threads, 0, stream>>>(
+                static_cast<const std::int32_t*>(ids.data) + row,
+                static_cast<const uint4*>(table.qdata),
+                static_cast<uint4*>(out.data) + row * (4096 / 8));
+        CUDA_CHECK(cudaGetLastError());
+    }
+}
+#endif
+
+EmbeddingLaunch select_bf16(const Weight& table, const Tensor& out) {
+#if NINFER_TARGET_SPARK
+    if (out.ne[0] == 4096 && common::operand::aligned(table.qdata, 16) &&
+        common::operand::aligned(out.data, 16))
+        return launch_bf16_d4096;
+    if (out.ne[0] == 2560 && common::operand::aligned(table.qdata, 16) &&
+        common::operand::aligned(out.data, 16))
+        return launch_bf16_d2560;
+#endif
+    return launch_bf16_scalar;
 }
 
 template <bool Grouped>
@@ -269,7 +303,27 @@ void launch_fp8(const Tensor& ids, const Weight& table, Tensor& out, cudaStream_
         static_cast<const __nv_bfloat16*>(table.scales), static_cast<__nv_bfloat16*>(out.data));
 }
 
+template <int Blocks, bool VectorStores>
+void launch_fp8_d2048(const Tensor& ids, const Weight& table, Tensor& out, cudaStream_t stream) {
+    constexpr int threads     = kernels::kFp8D2048Threads<Blocks>;
+    constexpr auto max_tokens = std::numeric_limits<int>::max() / Blocks;
+    for (std::int64_t start = 0; start < ids.ne[0]; start += max_tokens) {
+        const auto count = static_cast<int>(std::min<std::int64_t>(max_tokens, ids.ne[0] - start));
+        kernels::embed_gather_fp8_d2048_kernel<Blocks, VectorStores>
+            <<<count * Blocks, threads, 0, stream>>>(
+                static_cast<const std::int32_t*>(ids.data) + start,
+                static_cast<const uint4*>(table.qdata),
+                static_cast<const __nv_bfloat16*>(table.scales),
+                static_cast<__nv_bfloat16*>(out.data) + start * kernels::kEmbedGatherFp8D2048);
+        CUDA_CHECK(cudaGetLastError());
+    }
+}
+
 EmbeddingLaunch select_fp8(const Tensor& out) {
+    if (out.ne[0] == kernels::kEmbedGatherFp8D2048) {
+        if (!common::operand::aligned(out.data, 16)) return launch_fp8_d2048<1, false>;
+        return out.ne[1] <= 8 ? launch_fp8_d2048<2, true> : launch_fp8_d2048<1, true>;
+    }
     return out.ne[1] <= 176 ? launch_fp8<10> : launch_fp8<5>;
 }
 
@@ -297,7 +351,7 @@ void embedding(const Tensor& ids, const Weight& table, Tensor& out, CudaExecutio
         if (table.qdata == nullptr) {
             throw std::invalid_argument("embedding: dense table data must be non-null");
         }
-        launch_bf16(ids, table, out, stream);
+        select_bf16(table, out)(ids, table, out, stream);
     } break;
     case QType::Q6_G64_FP16:
         require_q6_metadata(table, out);

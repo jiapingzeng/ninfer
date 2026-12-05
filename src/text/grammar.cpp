@@ -3,12 +3,16 @@
 #include "text/unicode.h"
 
 #include <xgrammar/xgrammar.h>
+#include "fsm_builder.h"
 #include "grammar_functor.h"
 #include "grammar_impl.h"
+#include "json_string_grammar.h"
 #include "regex_converter.h"
 
 #include <algorithm>
 #include <chrono>
+#include <map>
+#include <mutex>
 #include <stdexcept>
 
 namespace ninfer::text {
@@ -93,40 +97,40 @@ xgrammar::Grammar choice_grammar(const std::vector<std::string>& choices) {
         builder.Get(builder.AddRuleWithHint("root", builder.AddChoices(alternatives))));
 }
 
-std::string quoted(unsigned char c) {
-    constexpr char hex[] = "0123456789abcdef";
-    std::string result   = "\"\\x00\"";
-    result[3]            = hex[c >> 4];
-    result[4]            = hex[c & 15];
-    return result;
-}
-
-// A small DFA consumes through the first complete delimiter, including delimiters split across
-// tokens. Concatenation keeps the user's rule names in their own namespace.
+// Consume through the first complete delimiter, including tokens that cross it.
 xgrammar::Grammar reasoning_prefix(std::string_view delimiter) {
-    std::string alphabet(delimiter);
-    std::sort(alphabet.begin(), alphabet.end());
-    alphabet.erase(std::unique(alphabet.begin(), alphabet.end()), alphabet.end());
-    std::string source = "root ::= s0\n";
-    for (std::size_t state = 0; state < delimiter.size(); ++state) {
-        source += "s" + std::to_string(state) + " ::= ";
-        for (unsigned char c : alphabet) {
-            std::string next(delimiter.substr(0, state));
-            next += static_cast<char>(c);
-            std::size_t matched = std::min(next.size(), delimiter.size());
-            while (matched && !next.ends_with(delimiter.substr(0, matched))) { --matched; }
-            source += quoted(c);
-            if (matched != delimiter.size()) { source += " s" + std::to_string(matched); }
-            source += " | ";
-        }
-        source += "[^";
-        for (unsigned char c : alphabet) {
-            const auto escaped = quoted(c);
-            source += escaped.substr(1, escaped.size() - 2);
-        }
-        source += "] s0\n";
+    if (delimiter.empty()) throw std::logic_error("empty reasoning delimiter");
+    const int length = static_cast<int>(delimiter.size());
+    std::vector<int> failure(length);
+    for (int i = 1, matched = 0; i < length; ++i) {
+        while (matched && delimiter[i] != delimiter[matched]) matched = failure[matched - 1];
+        if (delimiter[i] == delimiter[matched]) ++matched;
+        failure[i] = matched;
     }
-    return xgrammar::Grammar::FromEBNF(source);
+    xgrammar::FSM fsm;
+    for (int state = 0; state <= length; ++state) fsm.AddState();
+    // The first complete delimiter is terminal. A separate arbitrary-prefix rule
+    // would also accept overlapping delimiters across its concatenation boundary.
+    for (int state = 0; state < length; ++state) {
+        const auto advance = [&](int byte) {
+            int matched = state;
+            while (matched && byte != static_cast<unsigned char>(delimiter[matched]))
+                matched = failure[matched - 1];
+            return matched + (byte == static_cast<unsigned char>(delimiter[matched]));
+        };
+        int begin = 0, destination = advance(0);
+        for (int byte = 1; byte <= 256; ++byte) {
+            const int next = byte < 256 ? advance(byte) : -1;
+            if (next == destination) continue;
+            fsm.AddEdge(state, destination, begin, byte - 1);
+            begin       = byte;
+            destination = next;
+        }
+    }
+    xgrammar::GrammarBuilder builder;
+    const auto value = xgrammar::AddScalarStringFSM(
+        builder, xgrammar::FSMWithStartEnd(fsm, 0, {length}), "reasoning", false);
+    return xgrammar::GrammarNormalizer::Apply(builder.Get(builder.AddRuleWithHint("root", value)));
 }
 
 void validate(const xgrammar::Grammar& grammar, const std::vector<std::string>& vocab,
@@ -143,7 +147,8 @@ void validate(const xgrammar::Grammar& grammar, const std::vector<std::string>& 
     for (int i = 0; i < grammar->NumGrammarExprs(); ++i) {
         const auto expression = grammar->GetGrammarExpr(i);
         if (expression.type == Type::kTagDispatch || expression.type == Type::kTokenTagDispatch ||
-            expression.type == Type::kRegex || expression.type == Type::kSubstring) {
+            expression.type == Type::kRegex || expression.type == Type::kByteFSM ||
+            expression.type == Type::kSubstring) {
             throw std::invalid_argument("grammar uses an extension outside the GBNF contract");
         }
         if (expression.type == Type::kToken || expression.type == Type::kExcludeToken) {
@@ -174,14 +179,43 @@ RequestErrorKind constraint_error_kind(OutputConstraintKind kind) {
     throw std::invalid_argument("unknown output constraint kind");
 }
 
+class GrammarVocabulary::Impl {
+public:
+    explicit Impl(std::vector<std::string> value) : pieces(std::move(value)) {}
+
+    std::vector<std::string> pieces;
+    mutable std::mutex mutex;
+    mutable std::map<unsigned char, std::vector<std::int32_t>> indexes;
+};
+
+GrammarVocabulary::GrammarVocabulary(std::vector<std::string> pieces)
+    : impl_(std::make_unique<Impl>(std::move(pieces))) {}
+
+GrammarVocabulary::~GrammarVocabulary() = default;
+
+const std::vector<std::string>& GrammarVocabulary::pieces() const noexcept { return impl_->pieces; }
+
+const std::vector<std::int32_t>& GrammarVocabulary::containing(unsigned char byte) const {
+    std::lock_guard lock(impl_->mutex);
+    const auto found = impl_->indexes.find(byte);
+    if (found != impl_->indexes.end()) return found->second;
+    std::vector<std::int32_t> ids;
+    for (std::size_t i = 0; i < impl_->pieces.size(); ++i)
+        if (impl_->pieces[i].find(static_cast<char>(byte)) != std::string::npos)
+            ids.push_back(static_cast<std::int32_t>(i));
+    return impl_->indexes.emplace(byte, std::move(ids)).first->second;
+}
+
 class GrammarCompiler::Impl {
 public:
     Impl(std::vector<std::string> vocab_, std::vector<std::int32_t> eos_, std::size_t bytes)
-        : vocab(std::move(vocab_)), eos(std::move(eos_)),
+        : vocabulary(std::make_shared<GrammarVocabulary>(std::move(vocab_))),
+          vocab(vocabulary->pieces()), eos(std::move(eos_)),
           tokenizer(vocab, xgrammar::VocabType::RAW, static_cast<int>(vocab.size()), eos),
           compiler(tokenizer, 1, true, static_cast<std::int64_t>(bytes)) {}
 
-    std::vector<std::string> vocab;
+    std::shared_ptr<const GrammarVocabulary> vocabulary;
+    const std::vector<std::string>& vocab;
     std::vector<std::int32_t> eos;
     xgrammar::TokenizerInfo tokenizer;
     xgrammar::GrammarCompiler compiler;
@@ -197,6 +231,8 @@ public:
     std::size_t words;
     int tentative = 0;
     ConstraintObservation observed;
+    std::shared_ptr<const GrammarVocabulary> token_bytes;
+    std::unique_ptr<GrammarStateConstraint> state;
 
     void fill(std::span<std::uint32_t> target) {
         if (matcher.IsTerminated()) {
@@ -207,6 +243,7 @@ public:
         DLTensor tensor{target.data(), {kDLCPU, 0}, 2, {kDLInt, 32, 1}, shape, nullptr, 0};
         matcher.FillNextTokenBitmask(&tensor);
         if (vocabulary % 32) { target.back() &= (1u << (vocabulary % 32)) - 1u; }
+        if (state) state->filter(target);
     }
 };
 
@@ -216,10 +253,15 @@ GrammarCompiler::GrammarCompiler(std::vector<std::string> vocab, std::vector<std
 
 GrammarCompiler::~GrammarCompiler() = default;
 
+std::shared_ptr<const GrammarVocabulary> GrammarCompiler::vocabulary() const {
+    return impl_->vocabulary;
+}
+
 std::unique_ptr<GrammarSession>
 GrammarCompiler::compile_model(std::string_view identity,
                                const std::function<xgrammar::Grammar()>& build,
-                               std::string_view close, std::string_view continuation) {
+                               std::string_view close, std::string_view continuation,
+                               std::unique_ptr<GrammarStateConstraint> state) {
     const std::string key =
         "model:" + std::to_string(close.size()) + ":" + std::string(close) + std::string(identity);
     xgrammar::CompilationCacheAccess access;
@@ -234,10 +276,58 @@ GrammarCompiler::compile_model(std::string_view identity,
     auto session =
         std::make_unique<GrammarSession::Impl>(compiled, static_cast<int>(impl_->vocab.size()));
     session->observed.cache = cache_access(access);
-    if (!continuation.empty() && !session->matcher.AcceptString(std::string(continuation)))
-        throw RequestError(RequestErrorKind::InvalidToolConstraint,
-                           "assistant continuation is not a prefix of the tool grammar");
+    session->token_bytes    = impl_->vocabulary;
+    session->state          = std::move(state);
+    if (!continuation.empty()) {
+        if (!session->matcher.AcceptString(std::string(continuation)) ||
+            (session->state && !session->state->accept(continuation)))
+            throw RequestError(RequestErrorKind::InvalidToolConstraint,
+                               "assistant continuation is not a prefix of the tool constraint");
+        if (session->state) session->state->confirm();
+    }
     return std::unique_ptr<GrammarSession>(new GrammarSession(std::move(session)));
+}
+
+xgrammar::Grammar GrammarCompiler::build_constraint(const OutputConstraint& constraint) const {
+    const auto error_kind = constraint_error_kind(constraint.kind);
+    try {
+        auto choices = constraint.choices;
+        if (constraint.kind == OutputConstraintKind::Choice) {
+            if (!constraint.source.empty())
+                throw std::invalid_argument("choice uses literal alternatives, not source text");
+            std::sort(choices.begin(), choices.end());
+            choices.erase(std::unique(choices.begin(), choices.end()), choices.end());
+        } else if (!choices.empty()) {
+            throw std::invalid_argument("literal alternatives require a choice constraint");
+        }
+        if (constraint.kind == OutputConstraintKind::Grammar) {
+            auto parsed = xgrammar::Grammar::FromEBNF(constraint.source, "root");
+            validate(parsed, impl_->vocab, impl_->eos);
+            return parsed;
+        }
+        if (constraint.kind == OutputConstraintKind::Choice) { return choice_grammar(choices); }
+        if (constraint.kind == OutputConstraintKind::Regex) {
+            validate_utf8(constraint.source);
+            return xgrammar::GrammarNormalizer::Apply(
+                ScalarRegex().Apply(xgrammar::Grammar::FromRegex(
+                    xgrammar::NormalizeRegexPattern(constraint.source, true))));
+        }
+        return build_json_grammar(constraint);
+    } catch (const xgrammar::JSONSchemaCompileError& error) {
+        RequestErrorKind kind = RequestErrorKind::InvalidJsonSchema;
+        if (error.kind == xgrammar::SchemaErrorType::kUnsupportedSchema)
+            kind = RequestErrorKind::UnsupportedJsonSchema;
+        else if (error.kind == xgrammar::SchemaErrorType::kUnsatisfiableSchema)
+            kind = RequestErrorKind::UnsatisfiableJsonSchema;
+        throw RequestError(kind,
+                           std::string(error.what()) + " at " +
+                               (error.pointer.empty() ? "/" : error.pointer),
+                           error.pointer);
+    } catch (const xgrammar::LogFatalError& error) {
+        throw RequestError(error_kind, error.what());
+    } catch (const RequestError&) { throw; } catch (const std::invalid_argument& error) {
+        throw RequestError(error_kind, error.what());
+    }
 }
 
 std::unique_ptr<GrammarSession> GrammarCompiler::compile(const OutputConstraint& constraint,
@@ -262,22 +352,7 @@ std::unique_ptr<GrammarSession> GrammarCompiler::compile(const OutputConstraint&
         auto compiled = impl_->compiler.CompileCachedGrammar(
             key,
             [&] {
-                auto grammar = [&]() -> xgrammar::Grammar {
-                    if (constraint.kind == OutputConstraintKind::Grammar) {
-                        auto parsed = xgrammar::Grammar::FromEBNF(constraint.source, "root");
-                        validate(parsed, impl_->vocab, impl_->eos);
-                        return parsed;
-                    } else if (constraint.kind == OutputConstraintKind::Choice) {
-                        return choice_grammar(choices);
-                    } else if (constraint.kind == OutputConstraintKind::Regex) {
-                        validate_utf8(constraint.source);
-                        return xgrammar::GrammarNormalizer::Apply(
-                            ScalarRegex().Apply(xgrammar::Grammar::FromRegex(
-                                xgrammar::NormalizeRegexPattern(constraint.source, true))));
-                    } else {
-                        return build_json_grammar(constraint);
-                    }
-                }();
+                auto grammar = build_constraint(constraint);
                 if (!close.empty())
                     grammar = xgrammar::Grammar::Concat({reasoning_prefix(close), grammar});
                 return grammar;
@@ -347,15 +422,19 @@ std::uint32_t GrammarSession::masks(std::span<const std::int32_t> drafts,
                 draft < impl_->vocabulary && (mask[draft / 32] & (1u << (draft % 32))) != 0 &&
                 impl_->matcher.AcceptToken(draft)) {
                 ++advanced;
+                if (impl_->state && !impl_->state->accept(impl_->token_bytes->pieces()[draft]))
+                    throw std::logic_error("grammar state mask admitted an invalid draft");
             } else {
                 reachable = false;
             }
         }
     } catch (...) {
         if (advanced) { impl_->matcher.Rollback(advanced); }
+        if (impl_->state) impl_->state->discard();
         throw;
     }
     if (advanced) { impl_->matcher.Rollback(advanced); }
+    if (impl_->state) impl_->state->discard();
     return dead;
 }
 
@@ -367,6 +446,10 @@ void GrammarSession::accept(std::span<const std::int32_t> tokens) {
         if (impl_->matcher.IsTerminated() || !impl_->matcher.AcceptToken(token))
             throw std::logic_error("selected token violates the request grammar");
         ++impl_->tentative;
+        if (impl_->state && !impl_->state->accept(impl_->token_bytes->pieces()[token])) {
+            discard();
+            throw std::logic_error("selected token violates the request grammar state");
+        }
     }
 }
 
@@ -387,11 +470,15 @@ ConstraintObservation GrammarSession::observation() const {
     return result;
 }
 
-void GrammarSession::confirm() noexcept { impl_->tentative = 0; }
+void GrammarSession::confirm() noexcept {
+    impl_->tentative = 0;
+    if (impl_->state) impl_->state->confirm();
+}
 
 void GrammarSession::discard() {
     WorkTimer timer(impl_->observed.timings_collected, impl_->observed.matcher_seconds);
     if (impl_->tentative) { impl_->matcher.Rollback(impl_->tentative); }
     impl_->tentative = 0;
+    if (impl_->state) impl_->state->discard();
 }
 } // namespace ninfer::text

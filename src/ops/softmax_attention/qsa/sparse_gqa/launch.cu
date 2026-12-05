@@ -1,52 +1,24 @@
 #include "ops/softmax_attention/qsa/sparse_gqa/plan.h"
-#include "ops/common/host/launch.h"
-#include "ops/softmax_attention/qsa/sparse_gqa/prefill.cuh"
-#include "ops/softmax_attention/qsa/sparse_gqa/simt.cuh"
+#include "ops/common/host/operands.h"
+
+#include <algorithm>
 
 namespace ninfer::ops::detail::qsa {
+
 namespace {
-template <KvCacheStorage Storage, bool VectorCache>
-void launch(SparseGqaArguments a, SparseGqaPlan plan, SparseGqaLoad load_policy, int queries,
-            CudaExecutionView execution) {
-    constexpr bool Async = kSparseQuantized<Storage> && VectorCache;
-    if (plan.instance == SparseGqaInstance::FullPrefix) {
-        constexpr auto load   = Async ? SparseGqaLoad::InPlace : SparseGqaLoad::Direct;
-        constexpr auto kernel = sparse_gqa_all_select_kernel<Storage, 64, 4, VectorCache, load>;
-        constexpr int bytes =
-            (sizeof(SparseGqaStorage<Storage, 64, 4, load>) + 15) / 16 * 16 + 4 * 16 * 256 * 2;
-        const int shared = common::prepare_shared<bytes, kernel, true>();
-        kernel<<<(queries + 3) / 4 * 2, 128, shared, execution.stream()>>>(a);
-    } else if (plan.instance == SparseGqaInstance::Simt) {
-        sparse_gqa_simt_kernel<Storage, 8, VectorCache>
-            <<<dim3(queries * 24, a.splits), 256, 0, execution.stream()>>>(a);
-    } else if constexpr (Async) {
-        if (load_policy == SparseGqaLoad::InPlace)
-            sparse_gqa_mma_kernel<Storage, 32, 2, VectorCache, SparseGqaLoad::InPlace>
-                <<<dim3(queries * 2, a.splits), 64,
-                   sizeof(SparseGqaStorage<Storage, 32, 2, SparseGqaLoad::InPlace>),
-                   execution.stream()>>>(a);
-        else
-            sparse_gqa_mma_kernel<Storage, 32, 2, VectorCache, SparseGqaLoad::Staged>
-                <<<dim3(queries * 2, a.splits), 64,
-                   sizeof(SparseGqaStorage<Storage, 32, 2, SparseGqaLoad::Staged>),
-                   execution.stream()>>>(a);
-    } else {
-        sparse_gqa_mma_kernel<Storage, 32, 2, VectorCache>
-            <<<dim3(queries * 2, a.splits), 64, sizeof(SparseGqaStorage<Storage, 32, 2>),
-               execution.stream()>>>(a);
-    }
-    if (plan.partial)
-        sparse_gqa_merge_kernel<Storage><<<queries * 24, 128, 0, execution.stream()>>>(a);
-}
+__global__ void prefix_graph_slot() {}
 } // namespace
 
-void launch_sparse_gqa(const Tensor& query, const Tensor& gate, const PagedKVBatchLayerView& cache,
-                       const QsaBatchView& batch, const QsaBlockSelection& selected,
-                       SparseGqaPlan plan, const SparseGqaWorkspace& scratch, Tensor& out,
-                       CudaExecutionView execution) {
+void launch_sparse_gqa(const Tensor& query, const Tensor& gate,
+                       const ConstPagedKVBatchLayerView& cache, const QsaBatchView& batch,
+                       const QsaBlockSelection& selected, ContextBucket bucket, SparseGqaPlan plan,
+                       const SparseGqaWorkspace& scratch, Tensor& out, CudaExecutionView execution,
+                       const Tensor* token_to_seq, std::int64_t window_begin, int window_queries) {
     const auto i32  = [](const Tensor& t) { return static_cast<const int*>(t.data); };
-    const auto page = [](const Tensor& t) {
-        return SparseGqaPage{static_cast<const std::uint8_t*>(t.data), t.nb[1], t.nb[2], t.nb[3]};
+    const auto page = [](const ConstPagedPlaneView& t) {
+        return SparseGqaPage{static_cast<const std::uint8_t*>(t.data()),
+                             std::int64_t(t.row_stride_bytes()),
+                             std::int64_t(t.head_stride_bytes())};
     };
     SparseGqaArguments a{static_cast<const __nv_bfloat16*>(query.data),
                          static_cast<const __nv_bfloat16*>(gate.data),
@@ -58,10 +30,10 @@ void launch_sparse_gqa(const Tensor& query, const Tensor& gate, const PagedKVBat
                          i32(batch.positions),
                          i32(batch.valid_columns),
                          i32(batch.table_rows),
-                         i32(cache.block_tables),
+                         static_cast<const std::int64_t*>(cache.k_pages.records.page_offsets.data),
                          i32(selected.block_ids),
                          i32(selected.block_counts),
-                         cache.block_tables.nb[1] / 4,
+                         cache.k_pages.records.page_offsets.nb[1] / 8,
                          static_cast<float*>(scratch.numerator.data),
                          static_cast<float*>(scratch.maximum.data),
                          static_cast<float*>(scratch.sum.data),
@@ -70,38 +42,40 @@ void launch_sparse_gqa(const Tensor& query, const Tensor& gate, const PagedKVBat
                          plan.splits,
                          plan.key_rows,
                          0};
-    const auto queries = std::int64_t(a.tokens) * a.batch;
-    // This slab only bounds grid.x (including the 24-head merge); scratch/output indexing
-    // stays global and T is not a semantic launch limit.
-    constexpr int slab = 1 << 24;
-    for (a.begin = 0; a.begin < queries; a.begin += slab) {
-        const int n = int(std::min<std::int64_t>(slab, queries - a.begin));
-        const auto selected_launch =
-            select_sparse_gqa_launch(cache, plan, n, execution.multiprocessor_count());
-        const auto dispatch = [&]<KvCacheStorage Storage>() {
-            if (selected_launch.vector_cache)
-                launch<Storage, true>(a, plan, selected_launch.load, n, execution);
-            else
-                launch<Storage, false>(a, plan, selected_launch.load, n, execution);
-        };
-        switch (cache.storage) {
-        case KvCacheStorage::BFloat16:
-            dispatch.template operator()<KvCacheStorage::BFloat16>();
-            break;
-        case KvCacheStorage::Fp8E4M3Row256:
-            dispatch.template operator()<KvCacheStorage::Fp8E4M3Row256>();
-            break;
-        case KvCacheStorage::Int8Group64:
-            dispatch.template operator()<KvCacheStorage::Int8Group64>();
-            break;
-        case KvCacheStorage::Nvfp4Group16:
-            dispatch.template operator()<KvCacheStorage::Nvfp4Group16>();
-            break;
-        case KvCacheStorage::Fp8KeyNvfp4Value:
-            dispatch.template operator()<KvCacheStorage::Fp8KeyNvfp4Value>();
-            break;
-        default:
-            break; // Validated by the public wrapper.
+    a.union_tiles      = static_cast<SparseGqaUnionTile*>(scratch.union_tiles.data);
+    a.min_split_tiles  = plan.min_split_tiles;
+    a.direct_single    = plan.direct_single;
+    const auto aligned = [](const ConstPagedPlaneView& t) {
+        return common::operand::aligned(t.data(), 16) && t.row_stride_bytes() % 16 == 0 &&
+               t.head_stride_bytes() % 16 == 0 && t.plane.tensor.region.alignment % 16 == 0;
+    };
+    const HeadCounts heads{int(query.ne[1]), cache.num_kv_heads};
+    const bool vector_cache  = aligned(cache.k_pages) && aligned(cache.v_pages);
+    const int slab           = sparse_gqa_slab(plan);
+    const std::int64_t count = token_to_seq ? window_queries : std::int64_t(a.tokens) * a.batch;
+    for (std::int64_t offset = 0; offset < count; offset += slab) {
+        a.begin         = window_begin + offset;
+        const int width = int(std::min<std::int64_t>(slab, count - offset));
+        if (token_to_seq)
+            launch_sparse_gqa_instance(RaggedSparseGqaArguments{a, i32(*token_to_seq), width},
+                                       cache.storage, heads, bucket, plan, width, vector_cache,
+                                       execution);
+        else
+            launch_sparse_gqa_instance(a, cache.storage, heads, bucket, plan, width, vector_cache,
+                                       execution);
+    }
+    if (plan.prefix_graph_slots && !token_to_seq) {
+        // Only captured rectangular prefixes need slots for patching to the three
+        // additional union stages. Eager K2 uses just its ordinary prefix plan.
+        cudaStreamCaptureStatus status;
+        CUDA_CHECK(cudaStreamIsCapturing(execution.stream(), &status));
+        if (status == cudaStreamCaptureStatusActive) {
+            const auto windows = (count + kSparseGqaUnionWindow - 1) / kSparseGqaUnionWindow;
+            const auto slabs   = (count + slab - 1) / slab;
+            const auto extra =
+                windows * (4 + int(plan.merge_node)) - slabs * (1 + int(plan.merge_node));
+            for (std::int64_t i = 0; i < extra; ++i)
+                prefix_graph_slot<<<1, 1, 0, execution.stream()>>>();
         }
     }
     CUDA_CHECK(cudaGetLastError());

@@ -2,13 +2,23 @@
 
 #include "ninfer/types.h"
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <string>
 
 namespace ninfer::runtime {
 
-// Engine has already selected the model/mode preset, applied every explicit override,
-// and validated these values before constructing the runtime request.
+// A bounded tokenizer or partial media plan supplies a lower bound, not the full prompt length.
+[[nodiscard]] inline std::string context_length_error_message(std::size_t tokens,
+                                                              std::size_t max_context,
+                                                              bool lower_bound = false) {
+    return "maximum context length is " + std::to_string(max_context) +
+           " tokens, but the prepared prompt has " + (lower_bound ? "at least " : "") +
+           std::to_string(tokens) + " tokens";
+}
+
+// Engine has applied explicit overrides to the Frontend-selected preset and validated the result.
 struct ResolvedExecutionOptions {
     ResolvedSamplingParameters sampling;
     std::uint32_t requested_output_tokens = 0;
@@ -33,10 +43,6 @@ struct OutputDecision {
     std::uint32_t accepted_tokens   = 0;
     FinishReason finish_reason      = FinishReason::None;
     ContinuationAction continuation = ContinuationAction::Decode;
-    // Empty or one token-aligned frontier within the accepted span where model-history
-    // reconstruction gains an execution split. Frontend owns detection; Engine only transports
-    // this relative position.
-    std::optional<std::uint32_t> prefix_execution_split_after;
 
     [[nodiscard]] bool finished() const noexcept { return finish_reason != FinishReason::None; }
 };

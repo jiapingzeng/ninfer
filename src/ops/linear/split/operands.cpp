@@ -14,9 +14,9 @@ void require(bool condition, const char* reason) {
     if (!condition) throw std::invalid_argument(std::string(kOp) + ": " + reason);
 }
 
-void matrix(const Tensor& t, int rows, int columns) {
-    require(t.dtype == DType::BF16 && t.ne[0] == rows && t.ne[1] == columns && t.ne[2] == 1 &&
-                t.ne[3] == 1 && t.is_contiguous() && operand::aligned(t.data, 16),
+void matrix(const Tensor& t, int columns) {
+    require(t.dtype == DType::BF16 && t.ne[1] == columns && t.ne[2] == 1 && t.ne[3] == 1 &&
+                t.is_contiguous() && operand::aligned(t.data, 16),
             "invalid BF16 activation/output matrix");
 }
 
@@ -30,6 +30,14 @@ void validate_weight(const Weight& w) {
     }
     if (w.qtype == QType::NVFP4) {
         (void)common::validate_nvfp4_weight(w, kOp);
+        return;
+    }
+    if (w.qtype == QType::MXFP8) {
+        (void)common::validate_mxfp8_weight(w, kOp);
+        return;
+    }
+    if (w.qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32) {
+        (void)common::validate_fp8_block_fp32_weight(w, kOp);
         return;
     }
     require(operand::aligned(w.qdata, 16), "weight data must be 16-byte aligned");
@@ -72,6 +80,12 @@ std::array<operand::Range, 4> weight_ranges(const Weight& w) {
     case QType::FP8_E4M3FN_ROW_BF16:
         scales = std::uint64_t(w.n) * 2;
         break;
+    case QType::MXFP8:
+        scales = elements / 32;
+        break;
+    case QType::FP8_E4M3FN_BLOCK128X128_FP32:
+        scales = elements / (128 * 128) * 4;
+        break;
     case QType::NVFP4:
         codes  = elements / 2;
         scales = elements / 16;
@@ -96,39 +110,49 @@ Weights describe_weights(const ProjectionWeights& weights) {
     if (const auto* single = std::get_if<SingleProjectionWeight>(&weights))
         return {single->weight, nullptr, single->policy};
     const auto& pair = std::get<PairedProjectionWeights>(weights);
-    return {pair.first, &pair.second, LinearPolicy::A16Only};
+    return {pair.first.weight, &pair.second.weight, pair.first.policy, pair.second.policy};
 }
 
 void validate_interval(std::int32_t first, std::int32_t last) {
     require(first > 0 && last >= first, "invalid positive column interval");
 }
 
-void validate_segments(std::span<const std::int32_t> rows, const SplitShape& shape) {
-    require(rows.size() == shape.segments.size(), "invalid output segment count");
-    for (std::size_t i = 0; i < rows.size(); ++i)
-        require(rows[i] == shape.segments[i], "unsupported output segmentation");
-}
-
 void validate_operands(const Tensor& x, Weights weights, std::span<const Tensor> outputs,
-                       const SplitShape& shape, CudaExecutionView execution) {
+                       CudaExecutionView execution) {
     require(x.device == execution.device() && weights.first.device == execution.device() &&
                 (!weights.second || weights.second->device == execution.device()),
             "input and weights must belong to the execution device");
     validate_interval(x.ne[1], x.ne[1]);
-    matrix(x, shape.input_rows, x.ne[1]);
+    require(x.ne[0] == weights.first.k, "invalid BF16 activation geometry");
+    matrix(x, x.ne[1]);
     validate_weight(weights.first);
     if (weights.second) validate_weight(*weights.second);
-    require(outputs.size() == shape.segments.size(), "invalid output segment count");
     const auto input = operand::range(x.data, x.bytes(), kOp);
     for (std::size_t i = 0; i < outputs.size(); ++i) {
         require(outputs[i].device == execution.device(), "output belongs to another device");
-        matrix(outputs[i], shape.segments[i], x.ne[1]);
+        matrix(outputs[i], x.ne[1]);
         const auto out = operand::range(outputs[i].data, outputs[i].bytes(), kOp);
         operand::disjoint(out, input, kOp);
         disjoint_weights(out, weights);
         for (std::size_t j = 0; j < i; ++j)
             operand::disjoint(out, operand::range(outputs[j].data, outputs[j].bytes(), kOp), kOp);
     }
+}
+
+void validate_bias(const Tensor& bias, int rows, std::span<const Tensor> outputs,
+                   CudaExecutionView execution) {
+    require(bias.device == execution.device() && bias.dtype == DType::BF16 && bias.ne[0] == rows &&
+                bias.ne[1] == 1 && bias.ne[2] == 1 && bias.ne[3] == 1 && bias.is_contiguous() &&
+                operand::aligned(bias.data, 2),
+            "invalid BF16 bias vector");
+    const auto range = operand::range(bias.data, bias.bytes(), kOp);
+    for (const auto& out : outputs)
+        operand::disjoint(range, operand::range(out.data, out.bytes(), kOp), kOp);
+}
+
+void validate_bias_scratch(const Tensor& bias, MemorySpan scratch) {
+    operand::disjoint(operand::range(bias.data, bias.bytes(), kOp),
+                      operand::range(scratch.data, scratch.bytes, kOp), kOp);
 }
 
 void validate_scratch(const Tensor& x, Weights weights, std::span<const Tensor> outputs,

@@ -28,6 +28,7 @@ struct CausalAppendInput {
 
 struct CausalCachedInput {
     static constexpr bool writes_cache = false;
+    std::uint8_t reserved              = 0; // Empty struct padding varies across graph captures.
 };
 
 // Unnormalized FP32 numerator and sum. Maximum units belong to the owning
@@ -77,23 +78,23 @@ struct QuantizedCausalCacheView {
     Code* values;
     KeyScale* key_scales;
     ValueScale* value_scales;
-    const std::int32_t* tables;
+    const std::int64_t* tables;
     const std::int32_t* valid_columns;
     const std::int32_t* table_rows;
     int table_stride, kv_heads;
 };
 
-template <class View>
-View make_quantized_causal_cache_view(const PagedKVBatchLayerView& cache,
-                                      const Tensor* valid = nullptr, const Tensor* rows = nullptr) {
-    return {static_cast<typename View::Code*>(cache.k_pages.data),
-            static_cast<typename View::Code*>(cache.v_pages.data),
-            static_cast<typename View::KeyScale*>(cache.k_scale_pages.data),
-            static_cast<typename View::ValueScale*>(cache.v_scale_pages.data),
-            static_cast<const std::int32_t*>(cache.block_tables.data),
+template <class View, class Cache>
+View make_quantized_causal_cache_view(const Cache& cache, const Tensor* valid = nullptr,
+                                      const Tensor* rows = nullptr) {
+    return {static_cast<typename View::Code*>(cache.k_pages.data()),
+            static_cast<typename View::Code*>(cache.v_pages.data()),
+            static_cast<typename View::KeyScale*>(cache.k_scale_pages.data()),
+            static_cast<typename View::ValueScale*>(cache.v_scale_pages.data()),
+            static_cast<const std::int64_t*>(cache.k_pages.records.page_offsets.data),
             valid ? static_cast<const std::int32_t*>(valid->data) : nullptr,
             rows ? static_cast<const std::int32_t*>(rows->data) : nullptr,
-            cache.block_tables.ne[0],
+            cache.k_pages.records.page_offsets.ne[0],
             cache.num_kv_heads};
 }
 
@@ -103,8 +104,7 @@ void validate_quantized_causal_operands(const CausalAttentionOperands& p, View c
     if (p.query_heads != G::QHeads || cache.kv_heads != G::KVHeads || !p.q || !p.positions ||
         !p.out || !cache.keys || !cache.values || !cache.key_scales || !cache.value_scales ||
         !cache.tables || p.width < 1 || p.batch < 1 || p.visible_capacity < 1 ||
-        static_cast<std::int64_t>(p.visible_capacity) >
-            static_cast<std::int64_t>(cache.table_stride) * kPagedKVPageSize)
+        cache.table_stride < 1)
         throw std::invalid_argument("quantized causal attention: invalid operands");
 }
 
@@ -114,7 +114,7 @@ struct Bf16KvCacheView {
     using Value = std::conditional_t<Writable, __half, const __half>;
     Key* keys;
     Value* values;
-    const std::int32_t* tables;
+    const std::int64_t* tables;
     const std::int32_t* valid_columns;
     const std::int32_t* table_rows;
     int table_stride;
@@ -124,22 +124,21 @@ struct Bf16KvCacheView {
 
 using Bf16KvReadView = Bf16KvCacheView<false>;
 
-template <bool Writable>
-Bf16KvCacheView<Writable> bf16_kv_cache_view(const PagedKVBatchLayerView& cache,
-                                             const Tensor* valid = nullptr,
-                                             const Tensor* rows  = nullptr) {
-    return {static_cast<typename Bf16KvCacheView<Writable>::Key*>(cache.k_pages.data),
-            static_cast<typename Bf16KvCacheView<Writable>::Value*>(cache.v_pages.data),
-            static_cast<const std::int32_t*>(cache.block_tables.data),
+template <bool Writable, class Cache>
+Bf16KvCacheView<Writable> bf16_kv_cache_view(const Cache& cache, const Tensor* valid = nullptr,
+                                             const Tensor* rows = nullptr) {
+    return {static_cast<typename Bf16KvCacheView<Writable>::Key*>(cache.k_pages.data()),
+            static_cast<typename Bf16KvCacheView<Writable>::Value*>(cache.v_pages.data()),
+            static_cast<const std::int64_t*>(cache.k_pages.records.page_offsets.data),
             valid ? static_cast<const std::int32_t*>(valid->data) : nullptr,
             rows ? static_cast<const std::int32_t*>(rows->data) : nullptr,
-            cache.block_tables.ne[0],
+            cache.k_pages.records.page_offsets.ne[0],
             cache.head_dim,
             cache.num_kv_heads};
 }
 
 template <bool Writable>
-using Fp8KvCacheView = QuantizedCausalCacheView<std::uint8_t, __half, __half, Writable>;
+using Fp8KvCacheView = QuantizedCausalCacheView<std::uint8_t, std::uint8_t, std::uint8_t, Writable>;
 using Fp8KvReadView  = Fp8KvCacheView<false>;
 
 template <bool Writable>
@@ -152,7 +151,8 @@ using Nvfp4KvCacheView =
 using Nvfp4KvReadView = Nvfp4KvCacheView<false>;
 
 template <bool Writable>
-using K8V4KvCacheView = QuantizedCausalCacheView<std::uint8_t, __half, std::uint8_t, Writable>;
-using K8V4KvReadView  = K8V4KvCacheView<false>;
+using K8V4KvCacheView =
+    QuantizedCausalCacheView<std::uint8_t, std::uint8_t, std::uint8_t, Writable>;
+using K8V4KvReadView = K8V4KvCacheView<false>;
 
 } // namespace ninfer::ops::detail

@@ -8,21 +8,22 @@
 namespace ninfer::ops::detail::qsa {
 
 template <KvCacheStorage Storage, int N, int Warps, bool VectorCache,
-          SparseGqaLoad Load = SparseGqaLoad::Direct>
-__device__ __forceinline__ void sparse_gqa_mma(SparseGqaArguments a,
+          SparseGqaLoad Load = SparseGqaLoad::Direct, class Geometry, bool Ragged>
+__device__ __forceinline__ void sparse_gqa_mma(SparseGqaKernelArguments<Geometry, Ragged> a,
                                                SparseGqaStorage<Storage, N, Warps, Load>& s,
                                                std::int64_t q, int head, int split) {
     constexpr int NK = N / Warps, QKNt = NK / 8, PVKs = NK / 16;
     static_assert(NK >= 16 && NK % 16 == 0);
     auto* ks      = s.kv;
-    auto* vs      = s.kv + N * 256;
+    auto* vs      = s.kv + (Load == SparseGqaLoad::Aliased ? 0 : N * 256);
     const int tid = threadIdx.x, lane = tid & 31, warp = tid / 32;
     const auto work = a.work(q);
     if (work.size == 0) {
         if (a.numerator == nullptr)
-            for (int i = tid; i < 12 * 128; i += Warps * 32)
-                *reinterpret_cast<unsigned*>(a.out + (q * 24 + head * 12 + i / 128) * 256 +
-                                             (i % 128) * 2) = 0;
+            for (int i = tid; i < a.ratio * 128; i += Warps * 32)
+                *reinterpret_cast<unsigned*>(
+                    a.out + (q * a.query_heads + head * a.ratio + i / 128) * 256 + (i % 128) * 2) =
+                    0;
         return;
     }
     if (split >= work.splits) return;
@@ -46,14 +47,14 @@ __device__ __forceinline__ void sparse_gqa_mma(SparseGqaArguments a,
     constexpr float scale = common::kLog2E / 16.0f;
     const int gid = lane >> 2, lid = lane & 3;
     sparse_gqa_addresses<Storage>(a, s, work, q, head, start, end);
-    sparse_gqa_stage<Storage, N, Warps, VectorCache, true>(a, s, start, end);
+    unsigned key_scale = sparse_gqa_stage<Storage, N, Warps, VectorCache, true>(a, s, start, end);
 
     common::cp_commit();
     for (int k0 = start; k0 < end; k0 += N) {
-        common::cp_wait<0>();
-        __syncthreads();
-        sparse_gqa_expand_stage<Storage, true>(s);
-        sparse_gqa_stage<Storage, N, Warps, VectorCache, false>(a, s, k0, end);
+        const bool key_half = sparse_gqa_wait_stage<Storage, true>(s, key_scale);
+        sparse_gqa_expand_stage<Storage, true>(s, key_half, key_scale);
+        unsigned value_scale =
+            sparse_gqa_stage<Storage, N, Warps, VectorCache, false>(a, s, k0, end);
         common::cp_commit();
         float score[QKNt][4] = {};
 #pragma unroll
@@ -69,12 +70,11 @@ __device__ __forceinline__ void sparse_gqa_mma(SparseGqaArguments a,
                 sparse_gqa_qk<Storage>(score[n], qf[k], bf);
             }
         }
-        common::cp_wait<0>();
-        __syncthreads();
-        sparse_gqa_expand_stage<Storage, false>(s);
+        const bool value_half = sparse_gqa_wait_stage<Storage, false>(s, value_scale);
+        sparse_gqa_expand_stage<Storage, false>(s, value_half, value_scale);
         if (k0 + N < end) {
             sparse_gqa_addresses<Storage>(a, s, work, q, head, k0 + N, end);
-            sparse_gqa_stage<Storage, N, Warps, VectorCache, true>(a, s, k0 + N, end);
+            key_scale = sparse_gqa_stage<Storage, N, Warps, VectorCache, true>(a, s, k0 + N, end);
             common::cp_commit();
         }
         float maximum[2] = {-CUDART_INF_F, -CUDART_INF_F};
@@ -175,8 +175,8 @@ __device__ __forceinline__ void sparse_gqa_mma(SparseGqaArguments a,
 #pragma unroll
     for (int j = 0; j < 2; ++j) {
         const int h = gid + j * 8;
-        if (h >= 12) continue;
-        const auto row    = a.partial_row(q, split, head * 12 + h);
+        if (h >= a.ratio) continue;
+        const auto row    = a.partial_row(q, split, head * a.ratio + h);
         const bool direct = a.numerator == nullptr;
         const float inv   = direct ? __frcp_rn(sum[j]) : 1.0f;
 #pragma unroll
@@ -187,7 +187,7 @@ __device__ __forceinline__ void sparse_gqa_mma(SparseGqaArguments a,
                     *reinterpret_cast<float2*>(s.partial + h * 256 + d) =
                         make_float2(acc[n][2 * j] * inv, acc[n][2 * j + 1] * inv);
                 else
-                    sparse_gqa_store(a, q, head * 12 + h, d, acc[n][2 * j] * inv,
+                    sparse_gqa_store(a, q, head * a.ratio + h, d, acc[n][2 * j] * inv,
                                      acc[n][2 * j + 1] * inv);
             } else
                 *reinterpret_cast<float2*>(a.numerator + row * 256 + d) =
@@ -200,8 +200,9 @@ __device__ __forceinline__ void sparse_gqa_mma(SparseGqaArguments a,
     }
 }
 
-template <KvCacheStorage Storage, int N, int Warps, bool VectorCache, SparseGqaLoad Load>
-__device__ __forceinline__ void sparse_gqa_compute(SparseGqaArguments a,
+template <KvCacheStorage Storage, int N, int Warps, bool VectorCache, SparseGqaLoad Load,
+          class Geometry, bool Ragged>
+__device__ __forceinline__ void sparse_gqa_compute(SparseGqaKernelArguments<Geometry, Ragged> a,
                                                    SparseGqaStorage<Storage, N, Warps, Load>& s,
                                                    std::int64_t q, int head, int split) {
     sparse_gqa_mma<Storage, N, Warps, VectorCache, Load>(a, s, q, head, split);
@@ -215,76 +216,16 @@ __device__ __forceinline__ void sparse_gqa_compute(SparseGqaArguments a,
     }
 }
 
-template <int Queries>
-__device__ __forceinline__ bool sparse_gqa_all_selected(const SparseGqaArguments& a,
-                                                        std::int64_t first) {
-    const auto total = std::int64_t(a.tokens) * a.batch;
-    const auto last  = min(first + Queries, total);
-    if (first / a.tokens != (last - 1) / a.tokens) return false;
-    for (auto q = first; q < last; ++q) {
-        const auto work = a.work(q);
-        if (work.count != work.complete) return false;
-    }
-    return true;
-}
-
 template <KvCacheStorage Storage, int N, int Warps, bool VectorCache,
-          SparseGqaLoad Load = SparseGqaLoad::Direct>
-__launch_bounds__(Warps * 32) __global__ void sparse_gqa_mma_kernel(SparseGqaArguments a) {
+          SparseGqaLoad Load = SparseGqaLoad::Direct, class Geometry, bool Ragged>
+__launch_bounds__(Warps * 32) __global__
+    void sparse_gqa_mma_kernel(SparseGqaKernelArguments<Geometry, Ragged> a) {
     extern __shared__ __align__(16) unsigned char smem[];
     auto& s = *reinterpret_cast<SparseGqaStorage<Storage, N, Warps, Load>*>(smem);
-    sparse_gqa_compute<Storage, N, Warps, VectorCache, Load>(a, s, a.begin + blockIdx.x / 2,
-                                                             blockIdx.x % 2, blockIdx.y);
-}
-
-template <KvCacheStorage Storage>
-__global__ void sparse_gqa_merge_kernel(SparseGqaArguments a) {
-    const auto q = a.begin + blockIdx.x / 24;
-    const int h = blockIdx.x % 24, d = threadIdx.x * 2;
-    const auto work = a.work(q);
-    if (!work.size) {
-        *reinterpret_cast<unsigned*>(a.out + (q * 24 + h) * 256 + d) = 0;
-        return;
-    }
-    __shared__ float weights[64], denominator;
-    if (threadIdx.x < 32) {
-        const int lane = threadIdx.x;
-        float m        = -CUDART_INF_F;
-        for (int s = lane; s < work.splits; s += 32)
-            m = fmaxf(m, a.maximum[a.partial_row(q, s, h)]);
-        m         = common::warp_max(m);
-        float sum = 0;
-        for (int s = lane; s < work.splits; s += 32) {
-            const auto i  = a.partial_row(q, s, h);
-            const float w = softmax_log2_state_weight(a.maximum[i], a.sum[i], m);
-            weights[s]    = w;
-            sum += w * a.sum[i];
-        }
-        sum = common::warp_sum(sum);
-        if (lane == 0) denominator = sum;
-    }
-    __syncthreads();
-    float x = 0, y = 0;
-    for (int s = 0; s < work.splits; ++s) {
-        const auto v =
-            *reinterpret_cast<const float2*>(a.numerator + a.partial_row(q, s, h) * 256 + d);
-        x += weights[s] * v.x;
-        y += weights[s] * v.y;
-    }
-    const float inv = __frcp_rn(denominator);
-    if constexpr (kSparseRotatedValue<Storage>) {
-        __shared__ float row[256];
-        row[d]     = x * inv;
-        row[d + 1] = y * inv;
-        __syncthreads();
-        if (threadIdx.x < 32) {
-            float values[8];
-#pragma unroll
-            for (int i = 0; i < 8; ++i) values[i] = row[threadIdx.x + 32 * i];
-            sparse_gqa_inverse_gate(a, q, h, values);
-        }
-    } else
-        sparse_gqa_store(a, q, h, d, x * inv, y * inv);
+    const auto block = sparse_gqa_group_block(a, blockIdx.x);
+    sparse_gqa_compute<Storage, N, Warps, VectorCache, Load>(
+        a, s, a.begin + a.group_query(block), a.group_head(block),
+        sparse_gqa_split(a, blockIdx.x, blockIdx.y));
 }
 
 } // namespace ninfer::ops::detail::qsa

@@ -1,4 +1,6 @@
 #include "ninfer/ops/causal_conv1d_silu.h"
+#include <algorithm>
+#include <array>
 #include "ops/common/host/operands.h"
 #include "ops/linear_attention/causal_conv/launch.h"
 #include <cstdint>
@@ -18,12 +20,12 @@ void require_x_shape(const Tensor& x) {
 }
 
 void require_snapshot_x_shape(const Tensor& x) {
-    constexpr std::int32_t kMaximumBatch = 8;
     constexpr std::int32_t kMaximumWidth = 16;
     const std::int32_t width             = x.ne[1];
     const std::int32_t batch             = x.ne[2];
-    if (x.ne[0] <= 0 || width <= 0 || batch <= 0 || batch > kMaximumBatch || x.ne[3] != 1 ||
-        (batch > 1 && width > kMaximumWidth)) {
+    if (x.ne[0] <= 0 || width <= 0 || batch <= 0 || x.ne[3] != 1 ||
+        (batch > 1 && width > kMaximumWidth) ||
+        std::int64_t(width) * batch > std::numeric_limits<std::int32_t>::max()) {
         throw std::invalid_argument("causal_conv1d: unsupported snapshot [C,W,B] shape");
     }
 }
@@ -43,8 +45,8 @@ void require_state_shape(const Tensor& conv_state, std::int32_t C) {
 
 void require_snapshot_state_shape(const Tensor& conv_states, std::int32_t C, std::int32_t width,
                                   std::int32_t batch) {
-    if (conv_states.ne[0] != C || conv_states.ne[1] != 3 || conv_states.ne[2] < width * batch ||
-        conv_states.ne[3] != 1) {
+    if (conv_states.ne[0] != C || conv_states.ne[1] != 3 ||
+        conv_states.ne[2] < std::int64_t(width) * batch || conv_states.ne[3] != 1) {
         throw std::invalid_argument(
             "causal_conv1d: conv_states must have shape [C,3,S] with S>=B*W");
     }
@@ -55,14 +57,6 @@ void require_out_shape(const Tensor& x, const Tensor& out) {
         if (out.ne[d] != x.ne[d]) {
             throw std::invalid_argument("causal_conv1d: out shape must match x");
         }
-    }
-}
-
-void require_selector_shape(const Tensor& selector, std::int32_t batch, const char* label) {
-    if (selector.ne[0] != batch || selector.ne[1] != 1 || selector.ne[2] != 1 ||
-        selector.ne[3] != 1) {
-        throw std::invalid_argument(std::string("causal_conv1d: ") + label +
-                                    " must have shape [B]");
     }
 }
 
@@ -92,6 +86,9 @@ detail::CausalConvSplitGeometry require_split_geometry(const Tensor& x, const Te
     }
     if (x.ne[0] == 10240 && out0.ne[0] == 2048 && out1.ne[0] == 2048 && out2.ne[0] == 6144) {
         return detail::CausalConvSplitGeometry::Rows2048x2048x6144;
+    }
+    if (x.ne[0] == 5120 && out0.ne[0] == 1024 && out1.ne[0] == 1024 && out2.ne[0] == 3072) {
+        return detail::CausalConvSplitGeometry::Rows1024x1024x3072;
     }
     throw std::invalid_argument("causal_conv1d: split received an unregistered row profile");
 }
@@ -241,8 +238,7 @@ void causal_conv1d_silu_split(const Tensor& x, const Tensor& weight, const Tenso
     require_split_nonoverlap(x, weight, conv_state_in, conv_state_out, out0, out1, out2);
 
     detail::launch_causal_conv_split(x, weight, conv_state_in, conv_state_out, out0, out1, out2,
-                                     geometry, detail::select_causal_conv_split_plan(x.ne[1]),
-                                     stream);
+                                     geometry, stream);
 }
 
 void causal_conv1d_silu(const Tensor& x, const Tensor& weight, Tensor& conv_state, Tensor& out,
@@ -250,62 +246,154 @@ void causal_conv1d_silu(const Tensor& x, const Tensor& weight, Tensor& conv_stat
     causal_conv1d_silu(x, weight, conv_state, conv_state, out, execution);
 }
 
-void causal_conv1d_silu_snapshot(const Tensor& x, const Tensor& weight, Tensor& conv_states,
-                                 const Tensor& valid_columns, const Tensor& initial_state_slots,
+void causal_conv1d_silu_snapshot(const Tensor& x, const Tensor& weight, ConstStateFieldView source,
+                                 Tensor& snapshots, const Tensor& valid_columns,
                                  const Tensor& snapshot_base_slots, Tensor& out,
                                  CudaExecutionView execution) {
-    const auto stream = execution.stream();
     const bool masked = valid_columns.data != nullptr;
-    if (x.dtype != DType::BF16 || weight.dtype != DType::BF16 || conv_states.dtype != DType::BF16 ||
-        out.dtype != DType::BF16) {
-        throw std::invalid_argument("causal_conv1d: x/weight/conv_states/out must be BF16");
-    }
-    if (initial_state_slots.dtype != DType::I32 || snapshot_base_slots.dtype != DType::I32 ||
-        (masked && valid_columns.dtype != DType::I32)) {
-        throw std::invalid_argument("causal_conv1d: snapshot selectors must be I32");
-    }
-
-    const std::int64_t n = common::operand::numel(x, "causal_conv1d");
-    (void)common::operand::numel(weight, "causal_conv1d");
-    (void)common::operand::numel(conv_states, "causal_conv1d");
-    if (masked) { (void)common::operand::numel(valid_columns, "causal_conv1d"); }
-    (void)common::operand::numel(initial_state_slots, "causal_conv1d");
-    (void)common::operand::numel(snapshot_base_slots, "causal_conv1d");
-    (void)common::operand::numel(out, "causal_conv1d");
-
     require_snapshot_x_shape(x);
-    const std::int32_t batch = x.ne[2];
-    require_weight_shape(weight, x.ne[0]);
-    require_snapshot_state_shape(conv_states, x.ne[0], x.ne[1], batch);
-    if (masked) { require_selector_shape(valid_columns, batch, "valid_columns"); }
-    require_selector_shape(initial_state_slots, batch, "initial_state_slots");
-    require_selector_shape(snapshot_base_slots, batch, "snapshot_base_slots");
-    require_out_shape(x, out);
-    if (n == 0) { return; }
-
-    for (const Tensor* tensor : std::initializer_list<const Tensor*>{&x, &weight, &out})
-        common::operand::contiguous_nonnull(*tensor, "causal_conv1d", "operand",
-                                            execution.device());
-    common::operand::slotted_tensor(conv_states, DType::BF16, {x.ne[0], 3, conv_states.ne[2]}, 2, 2,
-                                    "causal_conv1d", "states", execution.device());
-    if (masked) {
-        common::operand::contiguous_nonnull(valid_columns, "causal_conv1d", "valid_columns",
-                                            execution.device());
+    const auto channels = x.ne[0];
+    const auto batch    = x.ne[2];
+    common::operand::tensor(x, DType::BF16, {channels, x.ne[1], batch}, 2, "causal_conv1d", "x",
+                            execution.device());
+    common::operand::tensor(weight, DType::BF16, {channels, 4}, 2, "causal_conv1d", "weight",
+                            execution.device());
+    common::operand::tensor(out, DType::BF16, {channels, x.ne[1], batch}, 2, "causal_conv1d", "out",
+                            execution.device());
+    common::operand::state_field(source, DType::BF16, {channels, 3}, 2, "causal_conv1d", "source",
+                                 execution.device());
+    if (source.field.layers != 1 || source.records.byte_offsets.ne[0] != batch) {
+        throw std::invalid_argument("causal_conv1d: source row count differs from batch");
     }
-    common::operand::contiguous_nonnull(initial_state_slots, "causal_conv1d", "initial_state_slots",
-                                        execution.device());
-    common::operand::contiguous_nonnull(snapshot_base_slots, "causal_conv1d", "snapshot_base_slots",
-                                        execution.device());
-    const auto state_blocks = common::operand::blocks(conv_states, "causal_conv1d");
-    for (const Tensor* operand : std::initializer_list<const Tensor*>{
-             &x, &weight, &valid_columns, &initial_state_slots, &snapshot_base_slots, &out}) {
-        if (operand->data && common::operand::overlaps(
-                                 state_blocks, common::operand::range(*operand, "causal_conv1d")))
-            throw std::invalid_argument("causal_conv1d: operands overlap snapshot storage");
+    require_snapshot_state_shape(snapshots, channels, x.ne[1], batch);
+    common::operand::tensor(snapshots, DType::BF16, {channels, 3, snapshots.ne[2]}, 2,
+                            "causal_conv1d", "snapshots", execution.device());
+    if (masked) {
+        common::operand::tensor(valid_columns, DType::I32, {batch}, alignof(std::int32_t),
+                                "causal_conv1d", "valid columns", execution.device());
+    }
+    common::operand::tensor(snapshot_base_slots, DType::I32, {batch}, alignof(std::int32_t),
+                            "causal_conv1d", "snapshot bases", execution.device());
+    const std::array<const Tensor*, 7> operands{&x,
+                                                &weight,
+                                                &snapshots,
+                                                &valid_columns,
+                                                &source.records.byte_offsets,
+                                                &snapshot_base_slots,
+                                                &out};
+    for (std::size_t i = 0; i < operands.size(); ++i) {
+        if (!operands[i]->data) continue;
+        for (std::size_t j = i + 1; j < operands.size(); ++j) {
+            if (operands[j]->data &&
+                common::operand::overlaps(common::operand::range(*operands[i], "causal_conv1d"),
+                                          common::operand::range(*operands[j], "causal_conv1d"))) {
+                throw std::invalid_argument("causal_conv1d: snapshot operands overlap");
+            }
+        }
     }
     detail::launch_causal_conv_snapshot(
-        x, weight, conv_states, valid_columns, initial_state_slots, snapshot_base_slots, out,
-        detail::select_causal_conv_snapshot_plan(x.ne[1], batch, masked), stream);
+        x, weight, source, snapshots, valid_columns, snapshot_base_slots, out,
+        detail::select_causal_conv_snapshot_plan(x.ne[1], batch, masked), execution.stream());
+}
+
+namespace {
+namespace operand                    = common::operand;
+constexpr const char* ragged_conv_op = "causal_conv1d";
+
+template <class Launch>
+void ragged_conv(const Tensor& x, const Tensor& weight, const RaggedSequenceView& seq,
+                 ConstStateFieldView source, StateFieldView destination,
+                 std::span<Tensor* const> outputs, std::size_t alignment, Launch launch,
+                 CudaExecutionView execution) {
+    const auto device       = execution.device();
+    constexpr const auto op = ragged_conv_op;
+    operand::ragged_sequence(seq, op, device);
+    const int c = x.ne[0], n = seq.total_tokens(), rows = seq.num_seqs();
+    operand::tensor(x, DType::BF16, {c, n}, alignment, op, "input", device);
+    operand::tensor(weight, DType::BF16, {c, 4}, alignment, op, "weight", device);
+    for (const auto& field : std::array<ConstStateFieldView, 2>{source, destination}) {
+        operand::state_field(field, DType::BF16, {c, 3}, alignment, op, "state", device);
+        operand::shape(field.records.byte_offsets, {rows, 1, 1, 1}, op, "state offsets");
+        if (field.field.layers != 1)
+            throw std::invalid_argument("causal_conv1d: select one convolution layer");
+    }
+    const Tensor* inputs[] = {&x,
+                              &weight,
+                              &seq.cu_seqlens,
+                              &seq.seq_lengths,
+                              &seq.token_to_seq,
+                              &source.records.byte_offsets,
+                              &destination.records.byte_offsets};
+    for (std::size_t i = 0; i < outputs.size(); ++i) {
+        const auto& out = *outputs[i];
+        operand::tensor(out, DType::BF16, {out.ne[0], n}, alignment, op, "output", device);
+        for (const auto* input : inputs)
+            operand::disjoint(operand::range(out, op), operand::range(*input, op), op);
+        for (std::size_t j = 0; j < i; ++j)
+            operand::disjoint(operand::range(out, op), operand::range(*outputs[j], op), op);
+    }
+
+    auto in = source.field.metadata(), out = destination.field.metadata();
+    // These are field bases; only the kernels resolve the selected records.
+    in.data   = const_cast<std::byte*>(operand::state_field_base<const std::byte>(source));
+    out.data  = operand::state_field_base<std::byte>(destination);
+    in.device = out.device = device;
+    const auto* src        = static_cast<const std::int64_t*>(source.records.byte_offsets.data);
+    const auto* dst = static_cast<const std::int64_t*>(destination.records.byte_offsets.data);
+    const detail::CausalConvRagged ragged{{src, dst},
+                                          static_cast<const std::int32_t*>(seq.cu_seqlens.data),
+                                          static_cast<const std::int32_t*>(seq.seq_lengths.data),
+                                          static_cast<const std::int32_t*>(seq.token_to_seq.data),
+                                          n,
+                                          rows};
+    // Fixed-partition capture permits the short route to be selected from the host mirror.
+    const bool short_segments =
+        rows > 1 && rows <= 64 &&
+        std::adjacent_find(seq.host_cu_seqlens.begin(), seq.host_cu_seqlens.end(),
+                           [](int begin, int end) { return end - begin > 16; }) ==
+            seq.host_cu_seqlens.end();
+    launch(in, out, ragged, short_segments);
+}
+} // namespace
+
+void causal_conv1d_silu(const Tensor& x, const Tensor& weight, const RaggedSequenceView& seq,
+                        ConstStateFieldView source, StateFieldView destination, Tensor& out,
+                        CudaExecutionView execution) {
+    require_x_shape(x);
+    require_out_shape(x, out);
+    const std::array outputs{&out};
+    ragged_conv(
+        x, weight, seq, source, destination, outputs, 2,
+        [&](const Tensor& src, Tensor& dst, detail::CausalConvRagged ragged, bool short_segments) {
+            if (ragged.segments > 1)
+                return detail::launch_causal_conv_ragged(x, weight, src, dst, out, ragged,
+                                                         short_segments, execution.stream());
+            auto route = detail::select_causal_conv_plan(x, weight, src, dst, out);
+            // Device-selected scalar fields only guarantee natural BF16 alignment.
+            if (route == detail::CausalConvRoute::PrefillPairs)
+                route = detail::CausalConvRoute::PrefillScalar;
+            detail::launch_causal_conv(x, weight, src, dst, out, route, execution.stream(),
+                                       ragged.offsets);
+        },
+        execution);
+}
+
+void causal_conv1d_silu_split(const Tensor& x, const Tensor& weight, const RaggedSequenceView& seq,
+                              ConstStateFieldView source, StateFieldView destination, Tensor& out0,
+                              Tensor& out1, Tensor& out2, CudaExecutionView execution) {
+    const auto geometry = require_split_geometry(x, out0, out1, out2);
+    const std::array outputs{&out0, &out1, &out2};
+    ragged_conv(
+        x, weight, seq, source, destination, outputs, 4,
+        [&](const Tensor& src, Tensor& dst, detail::CausalConvRagged ragged, bool short_segments) {
+            if (ragged.segments > 1)
+                return detail::launch_causal_conv_split_ragged(x, weight, src, dst, out0, out1,
+                                                               out2, geometry, ragged,
+                                                               short_segments, execution.stream());
+            detail::launch_causal_conv_split(x, weight, src, dst, out0, out1, out2, geometry,
+                                             execution.stream(), ragged.offsets);
+        },
+        execution);
 }
 
 } // namespace ninfer::ops

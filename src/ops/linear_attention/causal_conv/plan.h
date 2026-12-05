@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/tensor.h"
+#include "core/platform.h"
 #include <cstdint>
 
 namespace ninfer::ops::detail {
@@ -18,7 +19,7 @@ struct CausalConvSnapshotPlan {
     bool masked;
 };
 
-enum class CausalConvSplitGeometry { Rows2048x2048x4096, Rows2048x2048x6144 };
+enum class CausalConvSplitGeometry { Rows2048x2048x4096, Rows2048x2048x6144, Rows1024x1024x3072 };
 
 inline CausalConvRoute select_causal_conv_plan(const Tensor& x, const Tensor& weight,
                                                const Tensor& state_in, const Tensor& state_out,
@@ -44,6 +45,7 @@ inline CausalConvSnapshotPlan select_causal_conv_snapshot_plan(int tokens, int b
         if (tokens <= 32) return {CausalConvSnapshotRoute::TokenParallel, false};
         return {CausalConvSnapshotRoute::Sequence, false};
     }
+    if (NINFER_TARGET_SPARK && batch > 8) return {CausalConvSnapshotRoute::BatchedSequence, masked};
     return {tokens > 1 && tokens <= 32 ? CausalConvSnapshotRoute::BatchedParallel
                                        : CausalConvSnapshotRoute::BatchedSequence,
             masked};

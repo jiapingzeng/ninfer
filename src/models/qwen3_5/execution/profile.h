@@ -5,6 +5,7 @@
 #include "models/qwen3_5/config.h"
 #include "models/load_options.h"
 #include "ninfer/ops/moe.h"
+#include "ninfer/ops/context_kv_materialize.h"
 
 #include <array>
 #include <memory>
@@ -13,8 +14,7 @@
 #include <vector>
 
 namespace ninfer::models::qwen3_5 {
-class LoadPlan;
-class Model;
+class ModelDefinition;
 
 namespace execution {
 
@@ -74,6 +74,7 @@ struct SelectorProfile {
 
 struct DraftProfile {
     ops::LinearProfile feature_projection, output_head;
+    std::optional<ops::ContextKVMaterializeProfile> context_materialization;
     std::vector<DraftBlockProfile> layers;
     std::optional<SelectorProfile> selector;
 };
@@ -88,6 +89,7 @@ struct ModelProfile {
     Config config;
     models::LoadOptions options;
     std::uint32_t public_tokens;
+    std::uint32_t control_token_limit = 0;
     TextProfile text;
     std::optional<MtpProfile> mtp;
     std::optional<qwen::VisionProfile> vision;
@@ -95,8 +97,7 @@ struct ModelProfile {
     std::optional<ProposalProfile> proposal;
 };
 
-[[nodiscard]] std::shared_ptr<const ModelProfile> describe_model(const LoadPlan&);
-[[nodiscard]] std::shared_ptr<const ModelProfile> describe_model(const Model&);
+[[nodiscard]] std::shared_ptr<const ModelProfile> describe_model(const ModelDefinition&);
 
 } // namespace execution
 } // namespace ninfer::models::qwen3_5

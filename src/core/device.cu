@@ -62,18 +62,6 @@ DeviceAllocationError::DeviceAllocationError(const char* operation, std::size_t 
     : std::runtime_error(std::string(operation) + ": insufficient Device memory"),
       requested_bytes_(requested_bytes) {}
 
-DeviceMemorySnapshot device_memory_snapshot(Device device) {
-    CudaDeviceScope scope(device);
-    DeviceMemorySnapshot snapshot;
-    CUDA_CHECK(cudaMemGetInfo(&snapshot.free_bytes, &snapshot.total_bytes));
-    return snapshot;
-}
-
-std::int64_t device_memory_growth(DeviceMemorySnapshot before, DeviceMemorySnapshot after) {
-    return static_cast<std::int64_t>(before.free_bytes) -
-           static_cast<std::int64_t>(after.free_bytes);
-}
-
 void cuda_check(cudaError_t err, const char* expr, const char* file, int line) {
     if (err == cudaSuccess) { return; }
     std::fprintf(stderr, "%s:%d: CUDA_CHECK(%s) failed: %s: %s\n", file, line, expr,
@@ -177,6 +165,15 @@ CudaExecutionView DeviceContext::transfer_view() const noexcept {
 
 CudaExecutionView DeviceContext::execution_view(cudaStream_t borrowed_stream) const {
     CudaDeviceScope scope(device());
+    cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+    const auto capture_error               = cudaStreamIsCapturing(borrowed_stream, &capture_status);
+    if (capture_error == cudaErrorStreamCaptureImplicit ||
+        (capture_error == cudaSuccess && capture_status != cudaStreamCaptureStatusNone)) {
+        throw std::logic_error("cannot admit a borrowed stream while it is capturing");
+    }
+    if (capture_error != cudaSuccess) {
+        throw std::runtime_error(cuda_error_message("cudaStreamIsCapturing failed", capture_error));
+    }
     int ordinal      = -1;
     const auto error = cudaStreamGetDevice(borrowed_stream, &ordinal);
     if (error != cudaSuccess) {
@@ -295,6 +292,14 @@ void CudaEventTimer::start() { CUDA_CHECK(cudaEventRecord(start_, stream_)); }
 
 void CudaEventTimer::record_stop() { CUDA_CHECK(cudaEventRecord(stop_, stream_)); }
 
+void CudaEventTimer::start_external() {
+    CUDA_CHECK(cudaEventRecordWithFlags(start_, stream_, cudaEventRecordExternal));
+}
+
+void CudaEventTimer::record_stop_external() {
+    CUDA_CHECK(cudaEventRecordWithFlags(stop_, stream_, cudaEventRecordExternal));
+}
+
 float CudaEventTimer::elapsed_ms() const {
     float ms = 0.0f;
     CUDA_CHECK(cudaEventElapsedTime(&ms, start_, stop_));
@@ -355,6 +360,14 @@ void CudaCompletionEvent::record_external(cudaStream_t stream) {
     if (status != cudaSuccess) {
         throw std::runtime_error(cuda_error_message("cudaEventRecordWithFlags failed", status));
     }
+}
+
+void CudaCompletionEvent::wait_external(cudaStream_t stream) const {
+    if (event_ == nullptr || stream == nullptr)
+        throw std::logic_error("CUDA completion event is not waitable");
+    const auto status = cudaStreamWaitEvent(stream, event_, cudaEventWaitExternal);
+    if (status != cudaSuccess)
+        throw std::runtime_error(cuda_error_message("cudaStreamWaitEvent external failed", status));
 }
 
 bool CudaCompletionEvent::ready() const {

@@ -1,6 +1,11 @@
+#include "core/platform.h"
 #include "ops/linear_attention/gated_delta_net/input_conv/plan.h"
 #include "ops/linear_attention/gated_delta_net/input_conv/workspace.h"
 #include <algorithm>
+
+#if NINFER_TARGET_RTX5090
+#    include "ops/linear_attention/gated_delta_net/input_conv/fp8/rtx5090/n12288_k2048.h"
+#endif
 
 namespace ninfer::ops::detail::gdn_input {
 
@@ -12,6 +17,11 @@ ProjectionPlan select_projection_plan(const WeightProfile& weights, std::int32_t
 }
 
 ConvPlan select_conv_plan(const WeightProfile& weights, Batch batch) {
+#if NINFER_TARGET_RTX5090
+    if (weights.format == Format::Fp8 &&
+        weights.geometry.input_rows == gdn_fp8_n12288_k2048::kInputRows)
+        return gdn_fp8_n12288_k2048::select_conv_plan(weights.policy, batch);
+#endif
     ConvPlan plan{select_projection_plan(weights, batch.columns())};
     switch (weights.format) {
     case Format::Q4Q5:
@@ -19,19 +29,7 @@ ConvPlan select_conv_plan(const WeightProfile& weights, Batch batch) {
             plan.kernel = ConvKernel::Q4Q5Fused;
         break;
     case Format::Q8:
-        if (weights.geometry.input_rows == 2560) {
-            if (batch.rows == 1 && batch.tokens <= 16)
-                plan.kernel = ConvKernel::Q8Window;
-            else if (batch.columns() <= 16 && !(batch.tokens == 1 && batch.rows >= 6) &&
-                     !(batch.tokens == 2 && batch.rows == 4))
-                plan.kernel = ConvKernel::Q8Aggregate;
-        } else if (batch.rows == 1) {
-            if (batch.tokens == 1)
-                plan.kernel = ConvKernel::Q8Decode;
-            else if (batch.tokens <= 16)
-                plan.kernel = ConvKernel::Q8SlicedK;
-        }
-        break;
+        return select_q8_conv_plan(weights, batch);
     case Format::Fp8:
         if (batch.rows == 1 && batch.tokens <= 3) plan.kernel = ConvKernel::Fp8Fused;
         break;
@@ -56,7 +54,7 @@ std::size_t convolution_capacity(const WeightProfile& weights, Publication publi
     const auto at = [&](std::int32_t tokens) {
         const auto plan = select_conv_plan(weights, {tokens, batch});
         return workspace_bytes(weights, plan.projection, tokens * batch,
-                               publication == Publication::Snapshot && plan.materialized());
+                               publication != Publication::Record && plan.materialized());
     };
     std::size_t capacity = 0;
     // Short-window routes are not monotone. Above 16, B=1 always materializes and the

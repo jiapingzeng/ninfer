@@ -1,7 +1,9 @@
+#include "core/platform.h"
 #include "ops/linear_attention/gated_delta_net/input_conv/operands.h"
 #include "ops/common/host/operands.h"
 
 #include <initializer_list>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -39,6 +41,8 @@ WeightProfile describe_profile(const ProjectionProfile& weights) {
     if (weights.second) {
         const auto& a = weights.first;
         const auto& b = *weights.second;
+        if (!valid_linear_policy(a.policy) || !valid_linear_policy(b.policy))
+            throw std::invalid_argument("GDN input: invalid activation permission");
         if (a.qtype != QType::Q4_G64_FP16 || b.qtype != QType::Q5_G64_FP16 || a.n != 4096 ||
             a.k != 5120 || b.n != 12288 || b.k != 5120)
             throw std::invalid_argument("GDN input: unsupported paired weight geometry");
@@ -50,7 +54,14 @@ WeightProfile describe_profile(const ProjectionProfile& weights) {
     if (w.qtype == QType::Q8_G32_FP16) {
         if (w.n == 12288 && w.k == 2048) return {Format::Q8, {2048, 4096}, w.policy};
         if (w.n == 16384 && w.k == 2560) return {Format::Q8, {2560, 6144}, w.policy};
+#if NINFER_TARGET_SPARK
+        if (w.n == 8192 && w.k == 2560) return {Format::Q8, {2560, 3072, 1024, 1024}, w.policy};
+#endif
     }
+#if NINFER_TARGET_RTX5090
+    if (w.qtype == QType::FP8_E4M3FN_ROW_BF16 && w.n == 12288 && w.k == 2048)
+        return {Format::Fp8, {2048, 4096}, w.policy};
+#endif
     if (w.n == 16384 && w.k == 5120) {
         if (w.qtype == QType::FP8_E4M3FN_ROW_BF16) return {Format::Fp8, {5120, 6144}, w.policy};
         if (w.qtype == QType::NVFP4) return {Format::Nvfp4, {5120, 6144}, w.policy};
@@ -64,7 +75,7 @@ WeightOperands describe_weights(const ProjectionWeights& weights) {
         return {profile, &single->weight, nullptr};
     }
     const auto& pair = std::get<PairedProjectionWeights>(weights);
-    return {profile, &pair.first, &pair.second};
+    return {profile, &pair.first.weight, &pair.second.weight};
 }
 
 void validate_weights(const WeightOperands& weights) {
@@ -92,26 +103,27 @@ void validate_interval(std::int32_t first, std::int32_t last) {
 void validate_batch_interval(Publication publication, std::int32_t batch, std::int32_t first,
                              std::int32_t last) {
     validate_interval(first, last);
-    if (batch < 1 || batch > 8 || (batch > 1 && last > 16) ||
+    if (publication == Publication::Update && (first != 1 || last != 1))
+        throw std::invalid_argument("GDN input update requires one token per row");
+    if (batch < 1 || std::int64_t(batch) * last > std::numeric_limits<std::int32_t>::max() ||
+        (batch > 1 && last > 16) ||
         (publication == Publication::Record && (first < 2 || last > 16)))
         throw std::invalid_argument("GDN convolution: unsupported batch/token interval");
 }
 
 Batch validate_convolution(const Tensor& x, const WeightOperands& weights,
-                           const Tensor& convolution, const Tensor& history,
-                           const Tensor& source_slots, const Tensor& valid_columns,
-                           const GdnConvOutputs& outputs, Publication publication,
-                           const Tensor& destination) {
+                           const Tensor& convolution, const ConstStateFieldView& history,
+                           const Tensor& valid_columns, const GdnConvOutputs& outputs,
+                           Publication publication, const Tensor& destination) {
     const Batch batch{x.ne[1], x.ne[2]};
     validate_batch_interval(publication, batch.rows, batch.tokens, batch.tokens);
     const auto& g = weights.geometry;
     require_tensor(x, DType::BF16, g.input_rows, batch.tokens, batch.rows, 16, "x");
     require_tensor(convolution, DType::BF16, g.channels(), 4, 1, 16, "convolution weight");
-    if (history.ne[2] < (publication == Publication::Snapshot ? batch.columns() : 1))
-        throw std::invalid_argument("GDN convolution: insufficient history slots");
-    common::operand::slotted_tensor(history, DType::BF16, {g.channels(), 3, history.ne[2]}, 2, 16,
-                                    "GDN convolution", "history", x.device);
-    require_selector(source_slots, batch.rows, "source slots");
+    common::operand::state_field(history, DType::BF16, {g.channels(), 3}, 16, "GDN convolution",
+                                 "history", x.device);
+    if (history.field.layers != 1 || history.records.byte_offsets.ne[0] != batch.rows)
+        throw std::invalid_argument("GDN convolution: source row count differs from batch");
     if (valid_columns.data) require_selector(valid_columns, batch.rows, "valid columns");
     require_tensor(outputs.query, DType::BF16, g.query_rows, batch.tokens, batch.rows, 16, "query");
     require_tensor(outputs.key, DType::BF16, g.key_rows, batch.tokens, batch.rows, 16, "key");
@@ -119,10 +131,19 @@ Batch validate_convolution(const Tensor& x, const WeightOperands& weights,
     require_tensor(outputs.z, DType::BF16, g.value_rows, batch.tokens, batch.rows, 16, "z");
     if (publication == Publication::Snapshot)
         require_selector(destination, batch.rows, "snapshot bases");
-    else
+    else if (publication == Publication::Record)
         require_tensor(destination, DType::BF16, g.channels(), batch.tokens, batch.rows, 16,
                        "convolution record");
     return batch;
+}
+
+void validate_update_destination(const StateFieldView& destination, int channels, Batch batch,
+                                 Device device) {
+    common::operand::state_field(destination, DType::BF16, {channels, 3}, 16, "GDN input",
+                                 "destination", device);
+    if (destination.field.layers != 1 || destination.records.byte_offsets.ne[0] != batch.rows) {
+        throw std::invalid_argument("GDN input: destination row count differs from batch");
+    }
 }
 
 void validate_storage(const WeightOperands& weights, std::span<const Tensor* const> tensors,

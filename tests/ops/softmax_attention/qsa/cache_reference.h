@@ -2,6 +2,8 @@
 
 #include "core/dtype.h"
 #include "ninfer/types.h"
+#include "ops/fp8_cache_reference.h"
+#include "ops/float_codec.h"
 
 #include <algorithm>
 #include <array>
@@ -10,6 +12,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <span>
 #include <stdexcept>
 #include <vector>
 
@@ -30,7 +33,7 @@ struct CacheEncoding {
 
 inline CacheEncoding cache_encoding(KvCacheStorage storage) {
     const VectorEncoding i8{Encoding::Int8, DType::I8, DType::FP16, 256, 4, 64, true};
-    const VectorEncoding fp8{Encoding::Fp8, DType::FP8_E4M3FN, DType::FP16, 256, 1, 256, true};
+    const VectorEncoding fp8{Encoding::Fp8, DType::FP8_E4M3FN, DType::U8, 256, 2, 128, true};
     const VectorEncoding nvfp4{Encoding::Nvfp4, DType::U8, DType::U8, 128, 16, 16, true};
     switch (storage) {
     case KvCacheStorage::BFloat16:
@@ -41,7 +44,7 @@ inline CacheEncoding cache_encoding(KvCacheStorage storage) {
         value.rotate = false;
         return {i8, value};
     }
-    case KvCacheStorage::Fp8E4M3Row256: {
+    case KvCacheStorage::Fp8E4m3fnGroup128Ue8m0: {
         auto value   = fp8;
         value.rotate = false;
         return {fp8, value};
@@ -71,10 +74,17 @@ inline std::uint16_t fp16_encode(float x) {
 inline float fp16_decode(std::uint16_t x) { return float(std::bit_cast<_Float16>(x)); }
 
 inline double positive_fp8(int code) {
-    const int exponent = code >> 3, fraction = code & 7;
-    if (code == 127) return std::numeric_limits<double>::quiet_NaN();
-    return exponent == 0 ? std::ldexp(double(fraction), -9)
-                         : std::ldexp(1.0 + fraction / 8.0, exponent - 7);
+    static const auto values = [] {
+        std::array<double, 128> result;
+        for (int i = 0; i < 127; ++i) {
+            const int exponent = i >> 3, fraction = i & 7;
+            result[i] = exponent == 0 ? std::ldexp(double(fraction), -9)
+                                      : std::ldexp(1.0 + fraction / 8.0, exponent - 7);
+        }
+        result[127] = std::numeric_limits<double>::quiet_NaN();
+        return result;
+    }();
+    return values[code];
 }
 
 inline double positive_fp4(int code) {
@@ -84,20 +94,30 @@ inline double positive_fp4(int code) {
 
 inline std::uint8_t encode_minifloat(float x, bool fp4) {
     const double magnitude = std::abs(double(x));
-    const auto value = [=](int code) { return fp4 ? positive_fp4(code) : positive_fp8(code); };
-    int low = 0, high = fp4 ? 7 : 126;
-    while (low < high) {
-        const int mid = (low + high) / 2;
-        if (value(mid) < magnitude)
-            low = mid + 1;
-        else
-            high = mid;
-    }
-    int selected = low;
-    if (low > 0) {
-        const double upper_error = std::abs(value(low) - magnitude);
-        const double lower_error = std::abs(value(low - 1) - magnitude);
-        if (lower_error < upper_error || (lower_error == upper_error && (low & 1))) --selected;
+    int selected           = 0;
+    if (!fp4 && magnitude < 448.0) {
+        const int lower          = float_codec::e4m3fn_floor_code(float(magnitude));
+        const double lower_error = magnitude - positive_fp8(lower);
+        const double upper_error = positive_fp8(lower + 1) - magnitude;
+        selected =
+            lower + (upper_error < lower_error || (upper_error == lower_error && (lower & 1)));
+    } else if (!fp4) {
+        selected = std::isnan(magnitude) ? 0 : 126;
+    } else {
+        int low = 0, high = 7;
+        while (low < high) {
+            const int mid = (low + high) / 2;
+            if (positive_fp4(mid) < magnitude)
+                low = mid + 1;
+            else
+                high = mid;
+        }
+        selected = low;
+        if (low > 0) {
+            const double upper_error = std::abs(positive_fp4(low) - magnitude);
+            const double lower_error = std::abs(positive_fp4(low - 1) - magnitude);
+            if (lower_error < upper_error || (lower_error == upper_error && (low & 1))) --selected;
+        }
     }
     return std::uint8_t(selected | (std::signbit(x) ? (fp4 ? 8 : 128) : 0));
 }
@@ -128,14 +148,17 @@ struct ReferenceScale {
 };
 
 inline ReferenceScale encode_scale(float absmax, Encoding encoding) {
+    if (encoding == Encoding::Fp8) {
+        const auto bits = fp8_cache_scale(absmax);
+        return {bits, float(fp8_cache_multiplier(bits))};
+    }
     if (absmax == 0) return {0, 0};
     if (encoding == Encoding::Nvfp4) {
         const float bounded = std::clamp(absmax / 6.0F, 0x1p-9F, 448.0F);
         const auto bits     = encode_minifloat(bounded, false);
         return {bits, float(positive_fp8(bits))};
     }
-    const float raw = encoding == Encoding::Int8 ? absmax / 127.0F
-                                                 : std::clamp(absmax / 448.0F, 0x1p-24F, 65504.0F);
+    const float raw = absmax / 127.0F;
     const auto bits = fp16_encode(raw);
     return {bits, fp16_decode(bits)};
 }
@@ -156,28 +179,34 @@ struct EncodedRow {
     std::vector<std::uint8_t> data, scales;
 };
 
-inline EncodedRow encode_row(std::array<float, 256> values, VectorEncoding format) {
+inline void encode_row_into(std::array<float, 256> values, VectorEncoding format,
+                            std::span<std::uint8_t> data, std::span<std::uint8_t> scales) {
     if (format.rotate) hadamard(values);
-    EncodedRow out{std::vector<std::uint8_t>(format.data_extent * dtype_size(format.data_dtype)),
-                   std::vector<std::uint8_t>(format.scale_extent * dtype_size(format.scale_dtype))};
+    if (format.encoding == Encoding::Nvfp4) std::fill(data.begin(), data.end(), 0);
     for (int begin = 0; begin < 256; begin += format.group) {
         float absmax = 0;
         for (int d = begin; d < begin + format.group; ++d)
             absmax = std::max(absmax, std::abs(values[d]));
         const auto scale = encode_scale(absmax, format.encoding);
         const int group  = begin / format.group;
-        if (format.encoding == Encoding::Nvfp4)
-            out.scales[group] = std::uint8_t(scale.bits);
+        if (format.scale_dtype == DType::U8)
+            scales[group] = std::uint8_t(scale.bits);
         else
-            write_u16(out.scales, 2 * group, scale.bits);
+            std::memcpy(scales.data() + 2 * group, &scale.bits, sizeof(scale.bits));
         for (int d = begin; d < begin + format.group; ++d) {
             const auto code = encode_code(values[d], scale.value, format.encoding);
             if (format.encoding == Encoding::Nvfp4)
-                out.data[d / 2] |= code << (4 * (d % 2));
+                data[d / 2] |= code << (4 * (d % 2));
             else
-                out.data[d] = code;
+                data[d] = code;
         }
     }
+}
+
+inline EncodedRow encode_row(std::array<float, 256> values, VectorEncoding format) {
+    EncodedRow out{std::vector<std::uint8_t>(format.data_extent * dtype_size(format.data_dtype)),
+                   std::vector<std::uint8_t>(format.scale_extent * dtype_size(format.scale_dtype))};
+    encode_row_into(values, format, out.data, out.scales);
     return out;
 }
 
@@ -199,10 +228,14 @@ inline bool compatible_key_encoding(std::array<double, 256> ideal, VectorEncodin
         const auto low    = encode_scale(float(std::max(0.0, absmax - delta)), format.encoding);
         const auto high   = encode_scale(float(absmax + delta), format.encoding);
         const int group   = begin / format.group;
-        const float scale = format.encoding == Encoding::Nvfp4
-                                ? float(positive_fp8(actual.scales[group]))
-                                : fp16_decode(read_u16(actual.scales, 2 * group));
-        if (!std::isfinite(scale) || scale < low.value || scale > high.value) return false;
+        const float scale =
+            format.encoding == Encoding::Nvfp4 ? float(positive_fp8(actual.scales[group]))
+            : format.encoding == Encoding::Fp8 ? float(fp8_cache_multiplier(actual.scales[group]))
+                                               : fp16_decode(read_u16(actual.scales, 2 * group));
+        // The zero FP8 group uses unit scale; the first nonzero group uses 2^-127.
+        if (!std::isfinite(scale) || scale < std::min(low.value, high.value) ||
+            scale > std::max(low.value, high.value))
+            return false;
         for (int d = begin; d < begin + format.group; ++d) {
             const auto code  = format.encoding == Encoding::Nvfp4
                                    ? (actual.data[d / 2] >> (4 * (d % 2))) & 15

@@ -1,6 +1,6 @@
 #include "models/common/qwen/frontend/chat_template.h"
 
-#include "models/common/qwen/frontend/media_cache.h"
+#include "models/common/frontend/media_cache.h"
 #include "models/common/qwen/frontend/prompt_layout.h"
 #include "text/unicode.h"
 
@@ -11,7 +11,9 @@
 namespace ninfer::models::qwen::frontend {
 namespace {
 
-using Json = nlohmann::ordered_json;
+using Json                     = nlohmann::ordered_json;
+constexpr auto kControlSegment = "ninfer_control_segment";
+constexpr auto kDataSegment    = "ninfer_data_segment";
 
 std::string_view role_name(ChatRole role) {
     switch (role) {
@@ -39,60 +41,87 @@ struct ContentSource {
     std::uint32_t reasoning_tag = 0;
 };
 
-void merge_option(Json& context, std::string_view key, const Json& value) {
-    const std::string name(key);
-    if (context.contains(name) && !context[name].is_null() && context[name] != value) {
-        throw std::invalid_argument("conflicting chat template parameter: " + name);
-    }
-    context[name] = value;
+Json tool_arguments(const ToolCall& call, std::size_t message, std::size_t index,
+                    ChatProtocol protocol) {
+    if (protocol == ChatProtocol::Legacy)
+        return models::frontend::parse_tool_history_arguments(call.arguments_json, call.name,
+                                                              message, index);
+    const auto argument_bytes = text::unicode_internal::trim_utf8(
+        call.arguments_json, true, true, text::unicode_internal::is_python_whitespace,
+        "tool call arguments");
+    const auto arguments =
+        std::string_view(call.arguments_json)
+            .substr(argument_bytes.begin, argument_bytes.end - argument_bytes.begin);
+    return models::frontend::parse_tool_history_arguments(arguments, call.name, message, index,
+                                                          /*allow_ordered_pairs=*/true);
 }
 
-Json template_parameters(const ChatRenderOptions& options, const Json& special_tokens) {
-    Json context = options.chat_template_kwargs_json.empty()
-                       ? Json::object()
-                       : Json::parse(options.chat_template_kwargs_json);
-    if (!context.is_object()) throw std::invalid_argument("chat_template_kwargs must be an object");
-    for (const auto& item : context.items()) {
-        const auto& key = item.key();
-        if (key == "messages" || key == "tools" || key == "add_generation_prompt" ||
-            key == "continue_final_message" || key == "bos_token" || key == "eos_token" ||
-            key == "pad_token" || key == "unk_token" || key == "sep_token" || key == "cls_token" ||
-            key == "mask_token" || key == "additional_special_tokens" ||
-            special_tokens.contains(key)) {
-            throw std::invalid_argument("chat_template_kwargs cannot override " + key);
-        }
+std::string_view qwen4_effort(std::string_view effort) {
+    if (effort == "none") return "off";
+    if (effort == "minimal") return "low";
+    if (effort == "medium") return "high";
+    if (effort == "max") return "xhigh";
+    if (effort == "off" || effort == "low" || effort == "high" || effort == "xhigh") return effort;
+    throw std::invalid_argument("invalid reasoning_effort template parameter");
+}
+
+Json template_parameters(const ChatRenderOptions& options, const Json& special_tokens,
+                         ChatProtocol protocol) {
+    Json context =
+        models::frontend::template_context(options.chat_template_kwargs_json, special_tokens);
+    for (const auto* key : {kControlSegment, kDataSegment}) {
+        if (context.contains(key))
+            throw std::invalid_argument(std::string("chat_template_kwargs cannot override ") + key);
     }
     for (const char* name :
          {"enable_thinking", "preserve_thinking", "reasoning_effort", "add_vision_id"}) {
         if (context.contains(name) && context[name].is_null()) context.erase(name);
     }
-    if (options.enable_thinking) merge_option(context, "enable_thinking", *options.enable_thinking);
+    if (options.enable_thinking)
+        models::frontend::merge_template_option(context, "enable_thinking",
+                                                *options.enable_thinking);
     if (options.preserve_thinking)
-        merge_option(context, "preserve_thinking", *options.preserve_thinking);
+        models::frontend::merge_template_option(context, "preserve_thinking",
+                                                *options.preserve_thinking);
+    const bool qwen4 = protocol == ChatProtocol::Qwen4;
     if (options.reasoning_effort) {
         const auto name = reasoning_effort_name(*options.reasoning_effort);
         if (name.empty()) throw std::invalid_argument("invalid reasoning effort");
-        merge_option(context, "reasoning_effort", name);
+        models::frontend::merge_template_option(context, "reasoning_effort", name);
     }
-    if (options.add_vision_id) merge_option(context, "add_vision_id", true);
+    if (options.add_vision_id)
+        models::frontend::merge_template_option(context, "add_vision_id", true);
     for (const char* name : {"enable_thinking", "preserve_thinking", "add_vision_id"}) {
         if (context.contains(name) && !context[name].is_boolean()) {
             throw std::invalid_argument(std::string(name) + " must be a boolean");
         }
     }
     if (context.contains("reasoning_effort")) {
-        const auto& effort = context["reasoning_effort"];
-        if (!effort.is_string() ||
-            (effort != "none" && effort != "minimal" && effort != "low" && effort != "medium" &&
-             effort != "high" && effort != "xhigh" && effort != "max")) {
+        auto& effort = context["reasoning_effort"];
+        if (!effort.is_string())
             throw std::invalid_argument("invalid reasoning_effort template parameter");
-        }
-        const bool thinking = effort != "none";
+        if (qwen4)
+            effort = std::string(qwen4_effort(effort.get_ref<const std::string&>()));
+        else if (effort != "none" && effort != "minimal" && effort != "low" && effort != "medium" &&
+                 effort != "high" && effort != "xhigh" && effort != "max")
+            throw std::invalid_argument("invalid reasoning_effort template parameter");
+        const bool thinking = effort != (qwen4 ? "off" : "none");
         if (context.contains("enable_thinking") && context["enable_thinking"] != thinking) {
-            throw std::invalid_argument("reasoning_effort conflicts with enable_thinking");
+            throw RequestError(RequestErrorKind::ConflictingPromptOptions,
+                               "reasoning_effort conflicts with enable_thinking",
+                               "reasoning_effort");
         }
-        // The protocol's 'none' is an explicit disable. Other efforts retain template defaults.
-        if (!thinking) context["enable_thinking"] = false;
+        context["enable_thinking"] = thinking;
+    }
+    if (!context.contains("enable_thinking") && options.defaults.enable_thinking)
+        context["enable_thinking"] = *options.defaults.enable_thinking;
+    if (!context.contains("preserve_thinking") && options.defaults.preserve_thinking)
+        context["preserve_thinking"] = *options.defaults.preserve_thinking;
+    if (qwen4) {
+        if (!context.contains("enable_thinking"))
+            context["enable_thinking"] =
+                options.continuation == PromptContinuationMode::NewAssistantTurn;
+        if (!context.contains("preserve_thinking")) context["preserve_thinking"] = true;
     }
     context.update(special_tokens);
     return context;
@@ -106,24 +135,9 @@ std::optional<std::size_t> containing_message(const PromptLayout& layout, text::
     return std::nullopt;
 }
 
-// Equal text alone does not prove equal control-token interpretation.
-bool same_prefix(const text::TemplateOutput& lhs, const text::TemplateOutput& rhs,
-                 std::size_t size) {
-    if (lhs.text.size() < size || rhs.text.size() < size ||
-        std::string_view(lhs.text).substr(0, size) != std::string_view(rhs.text).substr(0, size))
-        return false;
-    for (std::size_t i = 0;; ++i) {
-        const bool left  = i < lhs.literal_spans.size() && lhs.literal_spans[i].begin < size;
-        const bool right = i < rhs.literal_spans.size() && rhs.literal_spans[i].begin < size;
-        if (!left || !right) return left == right;
-        const auto a = lhs.literal_spans[i];
-        const auto b = rhs.literal_spans[i];
-        if (a.begin != b.begin || std::min(a.end, size) != std::min(b.end, size)) return false;
-    }
-}
-
-bool real_user(const ChatMessage& message) {
+bool real_user(const ChatMessage& message, ChatProtocol protocol) {
     if (message.role != ChatRole::User) return false;
+    if (protocol == ChatProtocol::Qwen4) return true;
     if (message.has_media()) return true;
     std::string content;
     for (const auto& part : message.parts) content += part.text;
@@ -131,6 +145,36 @@ bool real_user(const ChatMessage& message) {
         content, true, true, text::unicode_internal::is_whitespace, "message content");
     const auto body = std::string_view(content).substr(bytes.begin, bytes.end - bytes.begin);
     return !(body.starts_with("<tool_response>") && body.ends_with("</tool_response>"));
+}
+
+struct SerializedChat {
+    struct MediaAnchor {
+        std::size_t offset;
+        std::size_t index;
+        bool operator==(const MediaAnchor&) const = default;
+    };
+
+    text::TemplateOutput output;
+    std::vector<std::size_t> segments;
+    std::vector<MediaAnchor> media;
+};
+
+bool same_prefix(const SerializedChat& lhs, const SerializedChat& rhs, std::size_t size) {
+    if (!lhs.segments.empty() && size && size != lhs.output.text.size() &&
+        !std::ranges::binary_search(lhs.segments, size))
+        return false;
+    const auto media_end = [size](const SerializedChat& chat) {
+        return std::lower_bound(
+            chat.media.begin(), chat.media.end(), size,
+            [](const auto& anchor, auto offset) { return anchor.offset < offset; });
+    };
+    // Two reordered media items can render identical placeholder bytes.
+    return models::frontend::same_prefix(lhs.output, rhs.output, size) &&
+           std::equal(lhs.segments.begin(),
+                      std::lower_bound(lhs.segments.begin(), lhs.segments.end(), size),
+                      rhs.segments.begin(),
+                      std::lower_bound(rhs.segments.begin(), rhs.segments.end(), size)) &&
+           std::equal(lhs.media.begin(), media_end(lhs), rhs.media.begin(), media_end(rhs));
 }
 
 } // namespace
@@ -141,24 +185,93 @@ bool ChatMessage::has_media() const noexcept {
 }
 
 CompiledChatTemplate CompiledChatTemplate::resolve(std::string_view source, std::string source_name,
-                                                   Json special_tokens) {
-    return CompiledChatTemplate(text::JinjaTemplate(std::string(source), std::move(source_name)),
-                                std::move(special_tokens));
+                                                   Json special_tokens, ChatProtocol protocol) {
+    return CompiledChatTemplate({text::JinjaTemplate(std::string(source), std::move(source_name)),
+                                 std::move(special_tokens)},
+                                protocol);
+}
+
+void CompiledChatTemplate::validate_protocol() const {
+    constexpr std::uint32_t control_tag = 1, data_tag = 2, tool_tag = 3;
+    const std::vector<text::TemplateInputRegion> regions{
+        {std::string("/") + kControlSegment, control_tag},
+        {std::string("/") + kDataSegment, data_tag},
+        {"/messages/2/content", tool_tag}};
+    const std::vector<std::string> delimiters{kControlSegment, kDataSegment};
+    Json context                      = compiled_.special_tokens;
+    context[kControlSegment]          = "";
+    context[kDataSegment]             = "";
+    context["add_generation_prompt"]  = false;
+    context["continue_final_message"] = false;
+    const Json function{{"name", "lookup"}, {"arguments", Json::object()}};
+    context["messages"] = Json::array({
+        Json{{"role", "user"}, {"content", "Question"}},
+        Json{{"role", "assistant"},
+             {"content", ""},
+             {"reasoning_content", "Plan"},
+             {"tool_calls",
+              Json::array({Json{{"type", "function"}, {"id", "call"}, {"function", function}}})}},
+        Json{{"role", "tool"}, {"tool_call_id", "call"}, {"content", "Result"}},
+    });
+    context["tools"]    = Json::array(
+        {Json{{"type", "function"},
+                 {"function", {{"name", "lookup"}, {"parameters", {{"type", "object"}}}}}}});
+    bool tight_thinking = false, tool_result = false, control = false, data = false;
+    try {
+        const auto probe = compiled_.program.render(
+            context, {.regions = regions, .control_variables = delimiters});
+        for (const auto& region : probe.regions) {
+            control |= region.tag == control_tag;
+            data |= region.tag == data_tag;
+        }
+        const auto layout = inspect_prompt_layout(probe, {});
+        tight_thinking    = std::ranges::any_of(layout.messages, [&](const auto& block) {
+            constexpr std::string_view thinking = "<think>Plan</think>";
+            return block.role == ChatRole::Assistant && block.closed &&
+                   std::string_view(probe.text)
+                       .substr(block.content_begin, block.content_end - block.content_begin)
+                       .starts_with(thinking);
+        });
+        const auto body   = models::frontend::unique_output_region(probe, tool_tag);
+        if (body) {
+            const auto block = containing_message(layout, *body);
+            if (block) {
+                const auto& turn = layout.messages[*block];
+                tool_result      = turn.role == ChatRole::Tool && turn.closed &&
+                              body->begin == turn.content_begin &&
+                              body->end + 1 == turn.content_end && probe.text[body->end] == '\n';
+            }
+        }
+    } catch (const std::invalid_argument& error) {
+        // Legacy overrides can intentionally support a subset of conversations.
+        if (protocol_ == ChatProtocol::Qwen4)
+            throw std::invalid_argument(
+                std::string("Qwen4 chat template tool-turn probe failed: ") + error.what());
+    }
+    if (protocol_ == ChatProtocol::Qwen4 && !(tool_result && tight_thinking && control && data))
+        throw std::invalid_argument("Qwen4 tokenizer requires tight thinking, standalone tool "
+                                    "turns, and Qwen4 segment markers");
+    // A generic ChatML template may serialize a tool role without using the Qwen4 dialect.
+    if (protocol_ == ChatProtocol::Legacy && (control || data || (tool_result && tight_thinking)))
+        throw std::invalid_argument("legacy tokenizer cannot use a Qwen4 chat template");
 }
 
 RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messages,
                                           ChatRenderOptions options,
                                           const PreparationControl& control) const {
     if (messages.empty()) throw std::invalid_argument("chat requires at least one message");
-    check_preparation_control(control, "chat template");
+    models::frontend::check_preparation_control(control, "chat template");
     const bool continuation =
         options.continuation == PromptContinuationMode::ContinueFinalAssistant;
-    Json context = template_parameters(options, special_tokens_);
+    const bool qwen4 = protocol_ == ChatProtocol::Qwen4;
+    Json context     = template_parameters(options, compiled_.special_tokens, protocol_);
     if (continuation) {
+        if (context.value("enable_thinking", false))
+            throw RequestError(RequestErrorKind::UnsupportedPromptContinuation,
+                               "assistant prefill cannot be combined with enabled thinking");
         const auto& final = messages.back();
         if (final.role != ChatRole::Assistant || final.has_media() ||
-            !final.reasoning_content.empty() || !final.tool_calls.empty() ||
-            context.value("enable_thinking", false)) {
+            !final.reasoning_content.empty() || !final.tool_calls.empty()) {
             throw std::invalid_argument("assistant continuation requires a final text-only "
                                         "assistant message and disabled thinking");
         }
@@ -174,7 +287,8 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
         return id;
     };
     std::vector<ContentSource> sources(messages.size());
-    std::vector<Modality> media;
+    std::vector<models::frontend::Modality> media;
+    std::vector<std::uint32_t> media_tags;
     for (std::size_t i = 0; i < messages.size(); ++i) {
         const auto& message = messages[i];
         if (instruction(message.role) &&
@@ -185,8 +299,10 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
         Json value{{"role", role_name(message.role)}};
         const auto pointer = "/messages/" + std::to_string(i);
         auto& origin       = sources[i];
-        if (!message.has_media()) {
+        if (!message.has_media() && (!qwen4 || message.parts.size() < 2)) {
             std::string content;
+            if (message.role == ChatRole::Tool && message.tool_result_is_error)
+                content = "[tool_error]\n";
             for (const auto& part : message.parts) {
                 content += part.text;
                 origin.part_ends.push_back(content.size());
@@ -195,9 +311,11 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
             origin.tag       = tag(pointer + "/content");
         } else {
             value["content"] = Json::array();
+            if (message.role == ChatRole::Tool && message.tool_result_is_error)
+                value["content"].push_back({{"type", "text"}, {"text", "[tool_error]\n"}});
             for (std::size_t j = 0; j < message.parts.size(); ++j) {
                 const auto& part = message.parts[j];
-                const auto item  = pointer + "/content/" + std::to_string(j);
+                const auto item  = pointer + "/content/" + std::to_string(value["content"].size());
                 if (part.kind == ChatPartKind::Text) {
                     value["content"].push_back({{"type", "text"}, {"text", part.text}});
                     origin.part_tags.push_back(tag(item + "/text"));
@@ -205,8 +323,13 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
                 } else {
                     const bool image = part.kind == ChatPartKind::Image;
                     value["content"].push_back({{"type", image ? "image" : "video"}});
+                    if (qwen4) {
+                        value["content"].back()["ninfer_media_anchor"] = "";
+                        media_tags.push_back(tag(item + "/ninfer_media_anchor"));
+                    }
                     origin.part_media.push_back(media.size());
-                    media.push_back(image ? Modality::Image : Modality::Video);
+                    media.push_back(image ? models::frontend::Modality::Image
+                                          : models::frontend::Modality::Video);
                     origin.part_tags.push_back(0);
                 }
             }
@@ -217,15 +340,14 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
         }
         if (!message.tool_calls.empty()) {
             value["tool_calls"] = Json::array();
-            for (const auto& call : message.tool_calls) {
-                value["tool_calls"].push_back(
-                    {{"id", call.id},
-                     {"type", "function"},
-                     {"function",
-                      {{"name", call.name},
-                       {"arguments",
-                        (call.arguments_json.empty() ? Json::object()
-                                                     : Json::parse(call.arguments_json))}}}});
+            for (std::size_t j = 0; j < message.tool_calls.size(); ++j) {
+                const auto& call = message.tool_calls[j];
+                auto arguments   = tool_arguments(call, i, j, protocol_);
+                Json entry{
+                    {"type", "function"},
+                    {"function", {{"name", call.name}, {"arguments", std::move(arguments)}}}};
+                if (!call.id.empty()) entry["id"] = call.id;
+                value["tool_calls"].push_back(std::move(entry));
             }
         }
         if (!message.tool_call_id.empty()) value["tool_call_id"] = message.tool_call_id;
@@ -240,16 +362,71 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
         }
     }
     std::vector<std::string> control_variables;
-    for (const auto& item : special_tokens_.items()) control_variables.push_back(item.key());
+    for (const auto& item : compiled_.special_tokens.items())
+        control_variables.push_back(item.key());
+    std::uint32_t control_start = 0, data_start = 0;
+    if (qwen4) {
+        context[kControlSegment] = "";
+        context[kDataSegment]    = "";
+        control_variables.insert(control_variables.end(), {kControlSegment, kDataSegment});
+        control_start = tag(std::string("/") + kControlSegment);
+        data_start    = tag(std::string("/") + kDataSegment);
+    }
     text::TemplateRenderOptions execution{
-        .checkpoint        = [&] { check_preparation_control(control, "chat template"); },
+        .checkpoint =
+            [&] { models::frontend::check_preparation_control(control, "chat template"); },
         .regions           = regions,
         .control_variables = control_variables};
-    auto output = compiled_.render(context, execution);
-    auto layout = inspect_prompt_layout(output, media);
+    const auto serialize = [&](const Json& probe) {
+        SerializedChat serialized{.output = compiled_.program.render(probe, execution)};
+        if (qwen4)
+            serialized.segments =
+                extract_segment_boundaries(serialized.output, control_start, data_start);
+        if (!media_tags.empty()) {
+            for (const auto& region : serialized.output.regions) {
+                const auto tag = std::lower_bound(media_tags.begin(), media_tags.end(), region.tag);
+                if (tag == media_tags.end() || *tag != region.tag) continue;
+                if (region.begin != region.end)
+                    throw std::invalid_argument("chat template media anchor must be empty");
+                serialized.media.push_back(
+                    {region.begin, static_cast<std::size_t>(tag - media_tags.begin())});
+            }
+        }
+        return serialized;
+    };
+    const auto inspect = [&](const SerializedChat& rendered, std::size_t media_count) {
+        const auto modalities = std::span(media).first(media_count);
+        if (rendered.media.empty()) return inspect_prompt_layout(rendered.output, modalities);
+        std::vector<std::size_t> order;
+        std::vector<bool> seen(media_count);
+        for (const auto& anchor : rendered.media) {
+            if (anchor.index >= media_count || seen[anchor.index])
+                throw std::invalid_argument("chat template repeated a media anchor");
+            order.push_back(anchor.index);
+            seen[anchor.index] = true;
+        }
+        if (order.size() != media_count)
+            throw std::invalid_argument("chat template omitted a media anchor");
+        return inspect_prompt_layout(rendered.output, modalities, order);
+    };
+    auto serialized = serialize(context);
+    auto& output    = serialized.output;
+    auto layout     = inspect(serialized, media.size());
     std::string continuation_content;
     if (continuation) {
-        const auto content = unique_output_region(output, sources.back().tag);
+        const auto& tail = sources.back();
+        auto content     = models::frontend::unique_output_region(output, tail.tag);
+        for (const auto tag : tail.part_tags) {
+            const auto part = models::frontend::unique_output_region(output, tag);
+            if (!part || (content && content->end != part->begin)) {
+                content.reset();
+                break;
+            }
+            if (content)
+                content->end = part->end;
+            else
+                content = part;
+        }
         if (!content || layout.messages.empty())
             throw std::invalid_argument(
                 "chat template does not expose the final assistant content for continuation");
@@ -269,13 +446,16 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
         if (!output.literal_spans.empty())
             output.literal_spans.back().end =
                 std::min(output.literal_spans.back().end, output.text.size());
-        layout = inspect_prompt_layout(output, media);
+        std::erase_if(serialized.segments,
+                      [&](auto offset) { return offset >= output.text.size(); });
+        layout = inspect(serialized, media.size());
     }
     RenderedChat result;
-    result.continuation_content         = std::move(continuation_content);
-    result.starts_in_reasoning          = layout.starts_in_reasoning;
-    result.media_placeholders           = layout.media_placeholders;
-    result.rewrite_execution_boundaries = layout.execution_boundaries;
+    if (context.contains("enable_thinking"))
+        result.enable_thinking = context["enable_thinking"].get<bool>();
+    result.continuation_content = std::move(continuation_content);
+    result.starts_in_reasoning  = layout.starts_in_reasoning;
+    result.media_placeholders   = layout.media_placeholders;
     result.message_boundaries.resize(messages.size() + 1);
     result.cache_boundaries.resize(options.cache_markers.size());
 
@@ -288,11 +468,12 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
         Json probe = context;
         probe["messages"].erase(probe["messages"].begin() + static_cast<std::ptrdiff_t>(count),
                                 probe["messages"].end());
-        probe["add_generation_prompt"] = false;
+        probe["add_generation_prompt"]  = false;
+        probe["continue_final_message"] = false;
         try {
-            const auto rendered = compiled_.render(probe, execution);
-            if (same_prefix(output, rendered, rendered.text.size()))
-                boundary = rendered.text.size();
+            const auto rendered = serialize(probe);
+            if (same_prefix(serialized, rendered, rendered.output.text.size()))
+                boundary = rendered.output.text.size();
         } catch (const RequestError&) {
             throw;
         } catch (const std::invalid_argument&) { /* This subset has no independent serialization. */
@@ -306,6 +487,9 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
     std::vector<std::optional<std::size_t>> message_blocks(messages.size());
     std::vector<std::optional<text::ByteSpan>> content_regions(messages.size());
     std::vector<std::size_t> block_users(layout.messages.size());
+    std::vector<std::size_t> media_ordinals(media.size());
+    for (std::size_t ordinal = 0; ordinal < layout.media_placeholders.size(); ++ordinal)
+        media_ordinals[layout.media_placeholders[ordinal].item_index] = ordinal;
     for (std::size_t i = 0; i < sources.size(); ++i) {
         const auto& origin = sources[i];
         std::optional<text::ByteSpan> extent;
@@ -325,13 +509,16 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
             }
         }
         for (const auto index : origin.part_media) {
-            if (index) include(layout.media_placeholders[*index].bytes);
+            if (index) include(layout.media_placeholders[media_ordinals[*index]].bytes);
         }
         content_regions[i] = extent;
         if (extent) message_blocks[i] = containing_message(layout, *extent);
         if (message_blocks[i]) ++block_users[*message_blocks[i]];
     }
     for (std::size_t i = 0; i < messages.size(); ++i) {
+        // A Qwen4 tool-result run can be reordered. A marker after an input tool
+        // message needs an independent prefix render, even when its block is closed.
+        if (qwen4 && messages[i].role == ChatRole::Tool) continue;
         if (!message_blocks[i]) continue;
         const auto& block = layout.messages[*message_blocks[i]];
         if (block.closed && block_users[*message_blocks[i]] == 1)
@@ -361,16 +548,21 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
     if (!continuation) {
         std::optional<std::size_t> query_message;
         for (std::size_t i = messages.size(); i > 0; --i) {
-            if (real_user(messages[i - 1])) {
+            if (real_user(messages[i - 1], protocol_)) {
                 query_message = i - 1;
                 break;
             }
             // Imported history may begin with a tool result after its user turn was removed.
-            if (!query_message && messages[i - 1].role == ChatRole::Tool) query_message = i - 1;
+            if (!qwen4 && !query_message && messages[i - 1].role == ChatRole::Tool)
+                query_message = i - 1;
         }
-        if (query_message && message_blocks[*query_message]) {
-            for (std::size_t j = *message_blocks[*query_message] + 1; j < layout.messages.size();
-                 ++j) {
+        std::optional<std::size_t> begin;
+        if (query_message && message_blocks[*query_message])
+            begin = *message_blocks[*query_message] + 1;
+        else if (qwen4 && !query_message)
+            begin = 0;
+        if (begin) {
+            for (std::size_t j = *begin; j < layout.messages.size(); ++j) {
                 if (layout.messages[j].role == ChatRole::Assistant) {
                     first_tail_assistant = j;
                     break;
@@ -387,42 +579,48 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
         Json probe = context;
         probe["messages"].push_back({{"role", "user"}, {"content", ""}});
         probe["add_generation_prompt"] = false;
-        auto probe_options             = execution;
-        probe_options.regions          = {};
         try {
-            const auto next_turn     = compiled_.render(probe, probe_options);
+            const auto next_turn = [&] {
+                if (qwen4) return serialize(probe);
+                auto probe_options    = execution;
+                probe_options.regions = {};
+                return SerializedChat{.output = compiled_.program.render(probe, probe_options)};
+            }();
             const auto history_bytes = generation_begin.value_or(output.text.size());
-            retain_open_turn         = same_prefix(next_turn, output, history_bytes);
+            retain_open_turn         = same_prefix(next_turn, serialized, history_bytes);
         } catch (const RequestError&) { throw; } catch (const std::invalid_argument&) {
             retain_open_turn = false;
         }
     }
     if (generation_begin && *generation_begin > 0) {
         result.rewrite_checkpoint = RewriteCheckpointByteSpec{
-            .kind   = continuation || retain_open_turn ? RewriteCheckpointKind::ResponseReplay
-                                                       : RewriteCheckpointKind::TurnClosure,
-            .offset = *generation_begin,
+            .kind            = continuation || retain_open_turn
+                                   ? models::frontend::RewriteCheckpointKind::ResponseReplay
+                                   : models::frontend::RewriteCheckpointKind::TurnClosure,
+            .offset          = *generation_begin,
             .recovery_offset = *generation_begin};
     }
     if (!continuation && !retain_open_turn && first_tail_assistant) {
         const auto begin = layout.messages[*first_tail_assistant].begin;
         if (begin > 0)
-            result.rewrite_checkpoint =
-                RewriteCheckpointByteSpec{.kind            = RewriteCheckpointKind::TurnClosure,
-                                          .offset          = begin,
-                                          .recovery_offset = begin};
+            result.rewrite_checkpoint = RewriteCheckpointByteSpec{
+                .kind            = models::frontend::RewriteCheckpointKind::TurnClosure,
+                .offset          = begin,
+                .recovery_offset = begin};
     }
     const auto part_boundary = [&](std::size_t message,
                                    std::size_t part) -> std::optional<std::size_t> {
         const auto& origin = sources[message];
         if (part < origin.part_ends.size())
-            return source_boundary(output, origin.tag, origin.part_ends[part]);
+            return models::frontend::source_boundary(output, origin.tag, origin.part_ends[part]);
         if (part < origin.part_tags.size()) {
             if (origin.part_tags[part]) {
-                if (const auto region = unique_output_region(output, origin.part_tags[part]))
+                if (const auto region =
+                        models::frontend::unique_output_region(output, origin.part_tags[part]))
                     return region->end;
             } else if (origin.part_media[part]) {
-                return layout.media_placeholders[*origin.part_media[part]].bytes.end +
+                return layout.media_placeholders[media_ordinals[*origin.part_media[part]]]
+                           .bytes.end +
                        std::string_view("<|vision_end|>").size();
             }
         }
@@ -468,35 +666,106 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
                     // Some templates have no independently serializable message closing.
                     // An automatic hint can still retain the proven content prefix.
                     const auto message = marker.after_message_count - 1U;
-                    if (!messages[message].parts.empty())
+                    if (!messages[message].parts.empty() &&
+                        !(qwen4 && messages[message].role == ChatRole::Tool))
                         result.cache_boundaries[i] =
                             part_boundary(message, messages[message].parts.size() - 1U);
                 }
             }
             break;
-        case PromptCacheMarkerLocation::LeadingInstructionBoundary:
-            if (instruction(messages.front().role))
+        case PromptCacheMarkerLocation::LeadingInstructionBoundary: {
+            if (!instruction(messages.front().role)) break;
+            const auto& origin = sources.front();
+            auto remaining     = static_cast<std::size_t>(marker.leading_instruction_bytes);
+            if (origin.tag) {
                 result.cache_boundaries[i] =
-                    source_boundary(output, sources.front().tag, marker.leading_instruction_bytes);
+                    models::frontend::source_boundary(output, origin.tag, remaining);
+                break;
+            }
+            for (std::size_t j = 0; j < origin.part_tags.size(); ++j) {
+                const auto bytes = messages.front().parts[j].text.size();
+                if (remaining <= bytes) {
+                    result.cache_boundaries[i] =
+                        models::frontend::source_boundary(output, origin.part_tags[j], remaining);
+                    if (result.cache_boundaries[i] || remaining < bytes) break;
+                }
+                remaining -= bytes;
+            }
             break;
+        }
         case PromptCacheMarkerLocation::ToolBoundary:
             if (marker.after_tool_count && marker.after_tool_count <= tool_tags.size()) {
-                if (const auto region =
-                        unique_output_region(output, tool_tags[marker.after_tool_count - 1]))
+                if (const auto region = models::frontend::unique_output_region(
+                        output, tool_tags[marker.after_tool_count - 1]))
                     result.cache_boundaries[i] = region->end;
             }
             break;
+        case PromptCacheMarkerLocation::MessageContentBoundary: {
+            if (!marker.after_message_count || marker.after_message_count > messages.size()) break;
+            const auto index    = marker.after_message_count - 1U;
+            const auto& message = messages[index];
+            if (message.role != ChatRole::Assistant || message.has_media() ||
+                marker.after_message_part_count > message.parts.size() ||
+                marker.after_tool_call_count > message.tool_calls.size() ||
+                marker.reasoning_bytes > message.reasoning_content.size())
+                break;
+            Json probe  = context;
+            auto& turns = probe["messages"];
+            turns.erase(turns.begin() + index + 1U, turns.end());
+            auto& tail = turns[index];
+            if (tail["content"].is_array()) {
+                auto& parts = tail["content"];
+                parts.erase(parts.begin() + marker.after_message_part_count, parts.end());
+            } else {
+                std::string content;
+                for (std::size_t part = 0; part < marker.after_message_part_count; ++part)
+                    content += message.parts[part].text;
+                tail["content"] = std::move(content);
+            }
+            if (tail.contains("reasoning_content"))
+                tail["reasoning_content"] =
+                    message.reasoning_content.substr(0, marker.reasoning_bytes);
+            if (tail.contains("tool_calls")) {
+                auto& calls = tail["tool_calls"];
+                calls.erase(calls.begin() + marker.after_tool_call_count, calls.end());
+            }
+            probe["add_generation_prompt"]  = false;
+            probe["continue_final_message"] = false;
+            try {
+                const auto partial      = serialize(probe);
+                std::size_t media_count = 0;
+                for (std::size_t i = 0; i <= index; ++i)
+                    media_count +=
+                        std::count_if(sources[i].part_media.begin(), sources[i].part_media.end(),
+                                      [](const auto& item) { return item.has_value(); });
+                const auto partial_layout = inspect(partial, media_count);
+                if (!partial_layout.messages.empty()) {
+                    const auto& last = partial_layout.messages.back();
+                    if (last.role == ChatRole::Assistant && last.closed &&
+                        same_prefix(serialized, partial, last.content_end))
+                        result.cache_boundaries[i] = last.content_end;
+                }
+            } catch (const RequestError&) { throw; } catch (const std::invalid_argument&) {
+            }
+            break;
+        }
         case PromptCacheMarkerLocation::MessagePartBoundary:
             if (marker.after_message_count && marker.after_message_count <= sources.size() &&
                 marker.after_message_part_count) {
-                result.cache_boundaries[i] = part_boundary(marker.after_message_count - 1U,
-                                                           marker.after_message_part_count - 1U);
+                const auto message = marker.after_message_count - 1U;
+                if (qwen4 && messages[message].role == ChatRole::Tool) {
+                    const auto block = message_blocks[message];
+                    if (!block || prefix(message) != layout.messages[*block].begin) break;
+                }
+                result.cache_boundaries[i] =
+                    part_boundary(message, marker.after_message_part_count - 1U);
             }
             break;
         }
     }
-    result.text          = std::move(output.text);
-    result.literal_spans = std::move(output.literal_spans);
+    result.text               = std::move(output.text);
+    result.literal_spans      = std::move(output.literal_spans);
+    result.segment_boundaries = std::move(serialized.segments);
     return result;
 }
 

@@ -1,6 +1,6 @@
 #include "models/qwen3_5/execution/profile.h"
 
-#include "models/qwen3_5/load.h"
+#include "models/qwen3_5/definition.h"
 #include "ninfer/ops/weight_input.h"
 
 #include <algorithm>
@@ -14,10 +14,9 @@ std::int32_t dimension(std::uint64_t n) {
     return static_cast<std::int32_t>(n);
 }
 
-template <class Source>
 class Describe {
 public:
-    explicit Describe(const Source& plan) : plan_(plan) {}
+    explicit Describe(const ModelDefinition& plan) : plan_(plan) {}
 
     template <class Id>
     ops::LinearProfile linear(Id id) const {
@@ -99,10 +98,22 @@ public:
         return qwen::describe_vision(weights, [&](WeightId id) { return plan_.input(id); });
     }
 
-    DraftProfile draft(const DraftWeights& w) const {
+    DraftProfile draft(const dflash::Weights& w) const {
         DraftProfile out;
         out.feature_projection = linear(w.feature_projection);
         out.output_head        = linear(w.output_head_use);
+        const auto& config     = *plan_.config().draft;
+        if (config.dflash2) {
+            const auto key              = linear(w.layers.front().attention.context_key);
+            out.context_materialization = ops::ContextKVMaterializeProfile{
+                key.k,
+                dimension(config.attention.head_dim),
+                dimension(config.attention.num_key_value_heads),
+                static_cast<std::uint32_t>(config.sliding_window.value_or(0)),
+                key.qtype,
+                config.rms_norm_eps,
+                config.rope_theta};
+        }
         for (const auto& layer : w.layers) {
             out.layers.push_back({linear(layer.attention.output), dense(layer.mlp)});
         }
@@ -111,15 +122,15 @@ public:
     }
 
 private:
-    const Source& plan_;
+    const ModelDefinition& plan_;
 };
 
-template <class Source>
-std::shared_ptr<const ModelProfile> describe_model_impl(const Source& plan) {
-    auto out           = std::make_shared<ModelProfile>();
-    out->config        = plan.config();
-    out->options       = plan.options();
-    out->public_tokens = plan.resources().public_token_count;
+std::shared_ptr<const ModelProfile> describe_model_impl(const ModelDefinition& plan) {
+    auto out                 = std::make_shared<ModelProfile>();
+    out->config              = plan.config();
+    out->options             = plan.options();
+    out->public_tokens       = plan.resources().text.public_token_count;
+    out->control_token_limit = plan.resources().text.control_tokens->size();
     const Describe describe(plan);
     const auto& w         = plan.weights();
     out->text.output_head = describe.linear(w.text.output_head_use);
@@ -134,12 +145,9 @@ std::shared_ptr<const ModelProfile> describe_model_impl(const Source& plan) {
 
 } // namespace
 
-std::shared_ptr<const ModelProfile> describe_model(const LoadPlan& source) {
+std::shared_ptr<const ModelProfile> describe_model(const ModelDefinition& source) {
     return describe_model_impl(source);
 }
 
-std::shared_ptr<const ModelProfile> describe_model(const Model& source) {
-    return describe_model_impl(source);
-}
 
 } // namespace ninfer::models::qwen3_5::execution

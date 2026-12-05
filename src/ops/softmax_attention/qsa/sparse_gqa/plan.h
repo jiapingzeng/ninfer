@@ -1,82 +1,89 @@
 #pragma once
 
-#include "core/layout.h"
 #include "ops/softmax_attention/qsa/sparse_gqa/arguments.h"
-#include "ops/common/host/operands.h"
 #include "ninfer/ops/qsa.h"
-
-#include <algorithm>
 
 namespace ninfer::ops::detail::qsa {
 
-inline constexpr int kSparseGqaDirectQueries = 256;
-enum class SparseGqaInstance { Mma, Simt, FullPrefix };
+inline constexpr int kSparseGqaUnionWindow = 4096;
+
+// Slabs bound grid.x. Scratch and output indexing stay global.
+inline constexpr int kSparseGqaSlab              = 1 << 24;
+inline constexpr int kSparseGqaPackedSkewQueries = 32;
+
+std::int64_t sparse_gqa_direct_queries(HeadCounts heads, int sms);
+enum class SparseGqaInstance { Mma, FullPrefix, Grouped, BlockUnion };
 
 struct SparseGqaPlan {
     int key_rows, splits;
     SparseGqaInstance instance;
     bool partial;
+    int natural_splits      = 0; // Optional partition count for naturally aligned cache loads.
+    int min_split_tiles     = 1;
+    bool direct_single      = false;
+    bool delay_softmax      = false;
+    bool merge_node         = false;
+    bool reuse_buffer       = false;
+    bool prefix_graph_slots = false;
 };
 
-inline SparseGqaPlan select_sparse_gqa_plan(int tokens, int batch,
-                                            QsaSparseGqaExecutionEnvelope envelope, int sms) {
-    const auto queries = std::int64_t(tokens) * batch;
-    const auto visible = envelope.max_visible_tokens;
-    if (queries >= kSparseGqaDirectQueries)
-        return visible <= 2051 ? SparseGqaPlan{64, 1, SparseGqaInstance::FullPrefix, false}
-                               : SparseGqaPlan{32, 1, SparseGqaInstance::Mma, false};
-    // Budget parallel partitions independently of history. The envelope only bounds the
-    // selected support and admits a short-context arithmetic schedule.
-    const auto target =
-        std::max<std::int64_t>(1, (std::int64_t(sms) * 3 / 4 + queries - 1) / queries);
-    int splits = 1;
-    while (splits < target && splits < 32) splits *= 2;
-    const bool simt = visible <= 64;
-    if (simt) splits = std::max(1, splits / 12);
-    const int tiles = std::max(1, (int(std::min(visible, 2051u)) + 31) / 32);
-    return {32, std::min(splits, tiles), simt ? SparseGqaInstance::Simt : SparseGqaInstance::Mma,
-            true};
+inline int sparse_gqa_slab(SparseGqaPlan plan) {
+    return plan.instance == SparseGqaInstance::BlockUnion ? kSparseGqaUnionWindow : kSparseGqaSlab;
 }
 
-struct SparseGqaLaunchPlan {
-    SparseGqaLoad load;
+SparseGqaPlan select_sparse_gqa_plan(KvCacheStorage storage, int tokens, int batch,
+                                     HeadCounts heads, ContextBucket bucket, int sms);
+
+// Packed windows are selected per contiguous run of short segments.
+struct SparseGqaPackedWindows {
+    static constexpr int kLongSegment = 128;
+    int short_width;
+    int long_width = short_width;
+
+    int union_min_tokens            = 0;
+    static constexpr int kUnionMean = 16;
+
+    [[nodiscard]] bool use_union(int tokens, int segments) const {
+        return union_min_tokens && tokens >= union_min_tokens &&
+               tokens >= std::int64_t(segments) * kUnionMean;
+    }
+
+    [[nodiscard]] int limit(int tokens, int segments) const {
+        return tokens >= std::int64_t(segments) * kLongSegment ? long_width : short_width;
+    }
+};
+
+int sparse_gqa_long_direct_tokens(ContextBucket bucket);
+SparseGqaPackedWindows sparse_gqa_packed_windows(KvCacheStorage storage, HeadCounts heads,
+                                                 ContextBucket bucket, bool peeled_run = false);
+SparseGqaPlan select_sparse_gqa_packed_window_plan(KvCacheStorage storage, int width,
+                                                   int total_tokens, int segments, HeadCounts heads,
+                                                   ContextBucket bucket, int sms);
+
+struct SparseGqaLaunchShape {
+    int tokens, batch, queries, sms;
     bool vector_cache;
+    bool ragged = false;
 };
 
-inline SparseGqaLaunchPlan select_sparse_gqa_launch(const PagedKVBatchLayerView& cache,
-                                                    SparseGqaPlan plan, int queries, int sms) {
-    const auto aligned = [](const Tensor& t) {
-        return common::operand::aligned(t.data, 16) && t.nb[1] % 16 == 0 && t.nb[2] % 16 == 0 &&
-               t.nb[3] % 16 == 0;
-    };
-    const bool vector = aligned(cache.k_pages) && aligned(cache.v_pages);
-    if (cache.storage == KvCacheStorage::BFloat16 || !vector ||
-        plan.instance == SparseGqaInstance::Simt)
-        return {SparseGqaLoad::Direct, vector};
-    if (plan.instance == SparseGqaInstance::FullPrefix) return {SparseGqaLoad::InPlace, vector};
-    // In-place expansion adds barriers but retains three CTAs/SM. Choose it only when
-    // that residency removes a wave; otherwise use a separate packed staging slot.
-    const auto blocks  = std::int64_t(queries) * 2 * plan.splits;
-    const bool inplace = (blocks + 3 * sms - 1) / (3 * sms) < (blocks + 2 * sms - 1) / (2 * sms);
-    return {inplace ? SparseGqaLoad::InPlace : SparseGqaLoad::Staged, vector};
-}
+std::uint64_t sparse_gqa_launch_signature(KvCacheStorage storage, HeadCounts heads,
+                                          ContextBucket bucket, SparseGqaPlan plan,
+                                          SparseGqaLaunchShape shape);
 
 struct SparseGqaWorkspace {
-    Tensor numerator, maximum, sum;
+    Tensor numerator, maximum, sum, union_tiles;
 };
 
-template <class Allocator>
-SparseGqaWorkspace allocate_sparse_gqa_workspace(Allocator& allocator, int tokens, int batch,
-                                                 SparseGqaPlan plan) {
-    if (!plan.partial) return {};
-    return {allocator.alloc(DType::FP32, {256, 24, tokens, batch * plan.splits}, 256),
-            allocator.alloc(DType::FP32, {24, tokens, batch * plan.splits}, 256),
-            allocator.alloc(DType::FP32, {24, tokens, batch * plan.splits}, 256)};
-}
+template <class Arguments>
+void launch_sparse_gqa_instance(Arguments arguments, KvCacheStorage storage, HeadCounts heads,
+                                ContextBucket bucket, SparseGqaPlan plan, int queries,
+                                bool vector_cache, CudaExecutionView execution);
 
-void launch_sparse_gqa(const Tensor& query, const Tensor& gate, const PagedKVBatchLayerView& cache,
-                       const QsaBatchView& batch, const QsaBlockSelection& selected,
-                       SparseGqaPlan plan, const SparseGqaWorkspace& scratch, Tensor& out,
-                       CudaExecutionView execution);
+void launch_sparse_gqa(const Tensor& query, const Tensor& gate,
+                       const ConstPagedKVBatchLayerView& cache, const QsaBatchView& batch,
+                       const QsaBlockSelection& selected, ContextBucket bucket, SparseGqaPlan plan,
+                       const SparseGqaWorkspace& scratch, Tensor& out, CudaExecutionView execution,
+                       const Tensor* token_to_seq = nullptr, std::int64_t window_begin = 0,
+                       int window_queries = 0);
 
 } // namespace ninfer::ops::detail::qsa

@@ -1,4 +1,4 @@
-#include "runner.h"
+#include "support.h"
 
 namespace ninfer::test::hc {
 namespace {
@@ -14,8 +14,8 @@ int rejects(const char* label, Call&& call) {
 }
 } // namespace
 
-int validate(Form form, CudaExecutionView e) {
-    Fixture f(form, 2, false);
+int validate(Form form, CudaExecutionView e, int width) {
+    Fixture f(form, 2, false, width);
     f.set(Pattern::Random);
     f.upload(e.stream());
     int failed = 0;
@@ -46,6 +46,12 @@ int validate(Form form, CudaExecutionView e) {
         t->ne[3] = 2;
         failed += rejects("rank", [&] { f.invoke(e); });
         *t = saved;
+        if (t != &f.tw && t != used.front()) {
+            const int column_axis = (t == &f.tb || t == &f.tj) ? 1 : 2;
+            --t->ne[column_axis];
+            failed += rejects("operand column count", [&] { f.invoke(e); });
+            *t = saved;
+        }
     }
     Tensor& activation          = form == Form::ExpandNorm ? f.tb : f.th;
     const auto saved_activation = activation;

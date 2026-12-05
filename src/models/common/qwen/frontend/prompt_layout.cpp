@@ -26,39 +26,9 @@ std::size_t find_marker(const text::TemplateOutput& output, std::string_view mar
 
 } // namespace
 
-std::optional<text::ByteSpan> unique_output_region(const text::TemplateOutput& output,
-                                                   std::uint32_t tag) {
-    std::optional<text::ByteSpan> result;
-    for (const auto& region : output.regions) {
-        if (region.tag != tag) continue;
-        if (result) return std::nullopt;
-        result = text::ByteSpan{region.begin, region.end};
-    }
-    return result;
-}
-
-std::optional<std::size_t> source_boundary(const text::TemplateOutput& output, std::uint32_t tag,
-                                           std::size_t offset) {
-    std::optional<std::size_t> result;
-    for (const auto& region : output.regions) {
-        if (region.tag != tag || !region.source_offset) continue;
-        const auto begin = *region.source_offset;
-        if (offset < begin || offset - begin > region.end - region.begin) continue;
-        const auto mapped = region.begin + offset - begin;
-        if (result && *result != mapped) return std::nullopt;
-        result = mapped;
-    }
-    for (const auto& mapping : output.boundary_mappings) {
-        if (mapping.tag != tag || offset < mapping.source_begin || offset > mapping.source_end)
-            continue;
-        if (result && *result != mapping.offset) return std::nullopt;
-        result = mapping.offset;
-    }
-    return result;
-}
-
 PromptLayout inspect_prompt_layout(const text::TemplateOutput& output,
-                                   std::span<const Modality> media) {
+                                   std::span<const models::frontend::Modality> media,
+                                   std::span<const std::size_t> media_order) {
     PromptLayout result;
     const std::string_view source = output.text;
     for (auto pos = find_marker(output, kStart, 0); pos != std::string::npos;) {
@@ -89,19 +59,7 @@ PromptLayout inspect_prompt_layout(const text::TemplateOutput& output,
         if (closed && end < source.size() && source[end] == '\n') ++end;
         result.messages.push_back({parsed, pos, header_end + 1, content_end, end, closed});
         if (parsed == ChatRole::Assistant) {
-            result.execution_boundaries.push_back(header_end + 1);
-            constexpr std::string_view open = "<think>\n";
             const auto body = source.substr(header_end + 1, content_end - header_end - 1);
-            if (body.starts_with(open) &&
-                template_bytes(output, header_end + 1, header_end + 1 + open.size())) {
-                result.execution_boundaries.push_back(header_end + 1 + open.size());
-                const auto reasoning_close = find_marker(
-                    output, kCanonicalReasoningCloseSerialization, header_end + 1 + open.size());
-                if (reasoning_close != std::string::npos && reasoning_close < content_end) {
-                    result.execution_boundaries.push_back(
-                        reasoning_close + kCanonicalReasoningCloseSerialization.size());
-                }
-            }
             if (!closed && next == std::string::npos) {
                 // Only the final assistant prefix controls the initial output channel.
                 const auto open_end =
@@ -119,15 +77,16 @@ PromptLayout inspect_prompt_layout(const text::TemplateOutput& output,
         pos = next;
     }
 
-    // Each media input contributes one complete Qwen placeholder in input order.
+    // Each media input contributes one complete placeholder in the serialized turn order.
     for (std::size_t pos = 0; pos < source.size();) {
         const auto image = find_marker(output, "<|image_pad|>", pos);
         const auto video = find_marker(output, "<|video_pad|>", pos);
         const auto pad   = std::min(image, video);
         if (pad == std::string::npos) break;
-        const auto modality = pad == image ? Modality::Image : Modality::Video;
+        const auto modality =
+            pad == image ? models::frontend::Modality::Image : models::frontend::Modality::Video;
         const std::string_view token =
-            modality == Modality::Image ? "<|image_pad|>" : "<|video_pad|>";
+            modality == models::frontend::Modality::Image ? "<|image_pad|>" : "<|video_pad|>";
         if (pad < kVisionStart.size() ||
             source.substr(pad - kVisionStart.size(), kVisionStart.size()) != kVisionStart ||
             source.substr(pad + token.size(), kVisionEnd.size()) != kVisionEnd ||
@@ -136,8 +95,13 @@ PromptLayout inspect_prompt_layout(const text::TemplateOutput& output,
             throw std::invalid_argument(
                 "chat template media pad requires a complete Qwen vision wrapper");
         }
-        const auto index = result.media_placeholders.size();
-        if (index >= media.size() || media[index] != modality) {
+        const auto ordinal = result.media_placeholders.size();
+        if (ordinal >= media.size()) {
+            throw std::invalid_argument(
+                "chat template media placeholders must match input count, type and order");
+        }
+        const auto index = media_order.empty() ? ordinal : media_order[ordinal];
+        if (media[index] != modality) {
             throw std::invalid_argument(
                 "chat template media placeholders must match input count, type and order");
         }
@@ -148,6 +112,45 @@ PromptLayout inspect_prompt_layout(const text::TemplateOutput& output,
         throw std::invalid_argument("chat template omitted an input media placeholder");
     }
     return result;
+}
+
+std::vector<std::size_t> extract_segment_boundaries(text::TemplateOutput& output,
+                                                    std::uint32_t control_tag,
+                                                    std::uint32_t data_tag) {
+    std::vector<std::size_t> boundaries;
+    std::optional<std::size_t> data_begin;
+    const auto end_segment = [&](std::size_t end) {
+        if (data_begin && *data_begin < end) output.literal_spans.push_back({*data_begin, end});
+    };
+    const auto original_literals = output.literal_spans.size();
+    for (const auto& region : output.regions) {
+        if (region.tag != control_tag && region.tag != data_tag) continue;
+        if (region.begin != region.end)
+            throw std::logic_error("Qwen4 segment markers must be empty");
+        end_segment(region.begin);
+        if (boundaries.empty() || boundaries.back() != region.begin)
+            boundaries.push_back(region.begin);
+        data_begin = region.tag == data_tag ? std::optional(region.begin) : std::nullopt;
+    }
+    if (boundaries.empty()) return boundaries;
+    end_segment(output.text.size());
+    if (output.literal_spans.size() != original_literals) {
+        std::inplace_merge(
+            output.literal_spans.begin(), output.literal_spans.begin() + original_literals,
+            output.literal_spans.end(), [](auto a, auto b) { return a.begin < b.begin; });
+        std::size_t count = 0;
+        for (auto span : output.literal_spans) {
+            if (count && span.begin <= output.literal_spans[count - 1].end)
+                output.literal_spans[count - 1].end =
+                    std::max(output.literal_spans[count - 1].end, span.end);
+            else
+                output.literal_spans[count++] = span;
+        }
+        output.literal_spans.resize(count);
+    }
+    std::erase_if(boundaries,
+                  [&](auto offset) { return offset == 0 || offset == output.text.size(); });
+    return boundaries;
 }
 
 } // namespace ninfer::models::qwen::frontend

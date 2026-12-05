@@ -95,12 +95,25 @@ inline constexpr int bf16_tma_scratch_bytes =
           : linear_epilogue_bytes<Schedule, Epilogue>)+127) /
     128 * 128;
 
+template <class Epilogue, class State>
+struct Bf16TmaPreparedEpilogue : Epilogue {
+    State state;
+
+    template <class Schedule, bool FullTokens, class Output>
+    __device__ __forceinline__ void
+    finish_tile(const Output& output, unsigned char* storage,
+                float (&accum)[Schedule::kMmaRows][Schedule::kMmaTokens][4], int row_begin,
+                int token_begin, int rows, int tokens) const {
+        Epilogue::template finish_tile<Schedule, FullTokens>(output, storage, accum, row_begin,
+                                                             token_begin, rows, tokens, state);
+    }
+};
+
 template <class Schedule, bool FullTokens, class Output, class Epilogue, int Splits = 1,
           class WeightAccess = Bf16ContiguousTmaWeightAccess>
-__global__
-__launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void bf16_a16_tma_mma_kernel(
-    const __grid_constant__ Bf16TmaDescriptors descriptors, Output output, Epilogue epilogue,
-    int rows, int input_rows, int token_offset, int count) {
+__device__ __forceinline__ void bf16_a16_tma_mma_body(const Bf16TmaDescriptors& descriptors,
+                                                      Output output, Epilogue epilogue, int rows,
+                                                      int input_rows, int token_offset, int count) {
     constexpr int BR = Schedule::kBlockRows, BT = Schedule::kBlockTokens, BK = Schedule::kBlockK;
     constexpr int S       = Schedule::kStages;
     const int K           = Schedule::kStaticK ? Schedule::kStaticK : input_rows;
@@ -130,14 +143,39 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void bf16_a16_t
     constexpr bool collective = requires { Epilogue::kTmaCollective; };
     const int tid             = threadIdx.x - Schedule::kProducerThreads;
     const int warp = tid / 32, lane = tid & 31;
+    // Prepare only thread-private tile inputs. Shared staging remains owned by the
+    // contraction until its final collective barrier permits epilogue reuse.
+    const auto& prepared_epilogue = [&]() -> decltype(auto) {
+        if constexpr (requires {
+                          epilogue.template prepare_tile<Schedule, FullTokens>(
+                              row_begin, token_begin, rows, token_offset + count);
+                      }) {
+            static_assert(collective, "prepared TMA epilogues must be collective");
+            auto state = epilogue.template prepare_tile<Schedule, FullTokens>(
+                row_begin, token_begin, rows, token_offset + count);
+            return Bf16TmaPreparedEpilogue<Epilogue, decltype(state)>{epilogue, state};
+        } else {
+            return (epilogue);
+        }
+    }();
     float accum[Schedule::kMmaRows][Schedule::kMmaTokens][4] = {};
     if (threadIdx.x < Schedule::kProducerThreads) {
         if (threadIdx.x == 0) {
+            int phase = 0;
+            if constexpr (Schedule::kKPhaseStride > 0)
+                phase =
+                    static_cast<int>((std::int64_t(tile_r) * Schedule::kKPhaseStride) % tiles_k);
             for (int kt = 0; kt < tiles_k; ++kt) {
                 const int stage = kt % S;
                 common::cta_mbarrier_wait(empty + stage, 1U ^ ((kt / S) & 1U));
                 common::cta_mbarrier_arrive_expect_tx(full + stage, (BR + BT) * BK * 2);
-                const int k_sector = split_begin / 64 + kt * (BK / 64);
+                // The two operands traverse the same rotated reduction groups.
+                int ordered_kt = kt;
+                if constexpr (Schedule::kKPhaseStride > 0) {
+                    ordered_kt += phase;
+                    if (ordered_kt >= tiles_k) ordered_kt -= tiles_k;
+                }
+                const int k_sector = split_begin / 64 + ordered_kt * (BK / 64);
                 WeightAccess::template load<Schedule>(a + stage * BR * BK, &descriptors.weight,
                                                       k_sector, row_begin, full + stage);
                 bf16_tma_load<Schedule>(b + stage * BT * BK, &descriptors.activation, k_sector,
@@ -161,8 +199,18 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void bf16_a16_t
             if (lane == 0) common::cta_mbarrier_arrive(empty + stage);
         }
     }
-    bf16_finish_mma_tile<Schedule, FullTokens>(output, epilogue, storage, accum, row_begin,
+    bf16_finish_mma_tile<Schedule, FullTokens>(output, prepared_epilogue, storage, accum, row_begin,
                                                token_begin, rows, token_offset + count, warp, lane);
+}
+
+template <class Schedule, bool FullTokens, class Output, class Epilogue, int Splits = 1,
+          class WeightAccess = Bf16ContiguousTmaWeightAccess>
+__global__
+__launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void bf16_a16_tma_mma_kernel(
+    const __grid_constant__ Bf16TmaDescriptors descriptors, Output output, Epilogue epilogue,
+    int rows, int input_rows, int token_offset, int count) {
+    bf16_a16_tma_mma_body<Schedule, FullTokens, Output, Epilogue, Splits, WeightAccess>(
+        descriptors, output, epilogue, rows, input_rows, token_offset, count);
 }
 
 template <class Schedule, int Splits = 1, class Output, class Epilogue,

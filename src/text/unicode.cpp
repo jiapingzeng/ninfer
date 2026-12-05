@@ -96,6 +96,21 @@ bool is_letter(std::int32_t codepoint) noexcept {
     }
 }
 
+bool is_uppercase_or_titlecase_letter(std::int32_t codepoint) noexcept {
+    if (static_cast<std::uint32_t>(codepoint) < 0x80U) {
+        return codepoint >= 'A' && codepoint <= 'Z';
+    }
+    const auto category = utf8proc_category(codepoint);
+    return category == UTF8PROC_CATEGORY_LU || category == UTF8PROC_CATEGORY_LT;
+}
+
+bool is_lowercase_letter(std::int32_t codepoint) noexcept {
+    if (static_cast<std::uint32_t>(codepoint) < 0x80U) {
+        return codepoint >= 'a' && codepoint <= 'z';
+    }
+    return utf8proc_category(codepoint) == UTF8PROC_CATEGORY_LL;
+}
+
 bool is_mark(std::int32_t codepoint) noexcept {
     if (static_cast<std::uint32_t>(codepoint) < 0x80U) { return false; }
     switch (utf8proc_category(codepoint)) {
@@ -124,6 +139,7 @@ bool is_number(std::int32_t codepoint) noexcept {
 
 bool is_whitespace(std::int32_t codepoint) noexcept {
     if (static_cast<std::uint32_t>(codepoint) < 0x80U) { return is_ascii_whitespace(codepoint); }
+    if (codepoint == 0x85) return true; // NEXT LINE is White_Space but has category Cc.
     switch (utf8proc_category(codepoint)) {
     case UTF8PROC_CATEGORY_ZS:
     case UTF8PROC_CATEGORY_ZL:
@@ -132,6 +148,10 @@ bool is_whitespace(std::int32_t codepoint) noexcept {
     default:
         return false;
     }
+}
+
+bool is_python_whitespace(std::int32_t codepoint) noexcept {
+    return (codepoint >= 0x1c && codepoint <= 0x1f) || is_whitespace(codepoint);
 }
 
 } // namespace ninfer::text::unicode_internal

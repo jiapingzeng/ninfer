@@ -10,6 +10,14 @@ struct LinearIdentityEpilogue {
     __device__ __forceinline__ float apply(int, int, float value) const { return value; }
 };
 
+struct LinearBiasEpilogue {
+    const __nv_bfloat16* bias;
+
+    __device__ __forceinline__ float apply(int row, int, float value) const {
+        return value + __bfloat162float(bias[row]);
+    }
+};
+
 struct LinearResidualAddEpilogue {
     LinearBf16InputView residual;
 
@@ -35,6 +43,30 @@ linear_finish_row(const Output& output, const Epilogue& epilogue, int row, int t
                 const int global_token = token_begin + token;
                 output.store(row, global_token, epilogue.apply(row, global_token, values[token]));
             }
+        }
+    }
+}
+
+template <bool FullTokens, class Output, class Epilogue, bool FullRows = true>
+__device__ __forceinline__ void
+linear_finish_mma_fragment(const Output& output, const Epilogue& epilogue, int row, int token,
+                           float4 value, int rows, int tokens) {
+    if constexpr (requires { epilogue.store_fragment(output, row, token, value, rows, tokens); }) {
+        static_assert(FullRows, "row-tail MMA requires a scalar epilogue");
+        // A fragment consumer receives the atom origin and owns its token-tail predicates.
+        epilogue.store_fragment(output, row, token, value, rows, tokens);
+    } else {
+        if (FullTokens || token < tokens) {
+            if (FullRows || row < rows)
+                output.store(row, token, epilogue.apply(row, token, value.x));
+            if (FullRows || row + 8 < rows)
+                output.store(row + 8, token, epilogue.apply(row + 8, token, value.z));
+        }
+        if (FullTokens || token + 1 < tokens) {
+            if (FullRows || row < rows)
+                output.store(row, token + 1, epilogue.apply(row, token + 1, value.y));
+            if (FullRows || row + 8 < rows)
+                output.store(row + 8, token + 1, epilogue.apply(row + 8, token + 1, value.w));
         }
     }
 }
