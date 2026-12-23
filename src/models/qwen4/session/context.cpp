@@ -6,10 +6,38 @@
 
 namespace ninfer::models::qwen4 {
 
+std::optional<runtime::ContextTransferRequirement> SessionPlan::draft_fork_transfer() const {
+    if (!draft_context) return {};
+    return context::state_transfer_requirement({draft_context->bytes, 1},
+                                               runtime::ContextTransferDirection::DeviceToDevice);
+}
+
 std::size_t Session::checkpoint_extent() const noexcept { return impl_->checkpoints.size(); }
 
 std::uint64_t Session::checkpoint_catalog_revision() const noexcept {
     return impl_->checkpoints.revision();
+}
+
+std::uint64_t Session::residency_revision() const noexcept {
+    return impl_->directory.residency_revision();
+}
+
+bool Session::has_host_context() const noexcept { return impl_->directory.has_host_context(); }
+
+bool Session::checkpoint_state_on_device(CheckpointHandle h) const noexcept {
+    if (!impl_->checkpoints.valid(h)) return false;
+    const auto image = impl_->checkpoints.at(h).snapshot.continuation().image;
+    return impl_->directory.states().valid(image) &&
+           impl_->directory.states().device_resident(image);
+}
+
+std::optional<ContextDemand> Session::watermark_demand(const ContextAssessment& assessment,
+                                                       std::uint32_t active_lanes) const {
+    return impl_->directory.watermark_demand(assessment, active_lanes);
+}
+
+bool Session::device_needs_proactive_demote() const noexcept {
+    return impl_->directory.device_needs_proactive_demote();
 }
 
 std::vector<runtime::ContextTransferRequirement>
